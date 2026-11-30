@@ -366,14 +366,16 @@ def _backup_tick(client: SentinelClient, config) -> None:
 
     job = job_result["job"]
     job_id = job.get("id", "")
+    upload = job_result.get("upload", {})
+    encryption = upload.get("encryption", {})
     logger.info("Backup job claimed: id=%s kind=%s", job_id, job.get("job_kind"))
     try:
         payload = execute_backup(
             client,
             config,
             job,
-            job.get("upload", {}),
-            job.get("encryption", {}),
+            upload,
+            encryption,
         )
     except BackupError as exc:
         logger.error("Backup job %s failed: %s", job_id, exc)
@@ -422,9 +424,11 @@ def cmd_backup_now(args: argparse.Namespace) -> None:
     job = job_result["job"]
     job_id = job.get("id", "")
     print(f"Backup job {job_id} claimed — running now...")
+    upload = job_result.get("upload", {})
+    encryption = upload.get("encryption", {})
     try:
         payload = execute_backup(
-            client, config, job, job.get("upload", {}), job.get("encryption", {}),
+            client, config, job, upload, encryption,
         )
     except BackupError as exc:
         print(f"ERROR: backup failed: {exc}", file=sys.stderr)

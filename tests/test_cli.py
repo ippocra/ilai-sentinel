@@ -800,6 +800,120 @@ class TestDaemonJobPollCadence:
         assert len(calls) == 1, f"expected 1 poll in 120 cycles, got {len(calls)}"
 
 
+class TestBackupTickParsesMothershipResponse:
+    """Regression: the daemon must read ``upload`` and ``upload.encryption``
+    from the TOP LEVEL of the ``jobs/next`` response, not from the inner
+    ``job`` object. Mothership returns::
+
+        {"job": {...}, "upload": {..., "encryption": {plaintext_data_key, wrapped_data_key}}}
+
+    The inner ``job`` dict has no ``upload``/``encryption`` keys. Reading them
+    off ``job`` silently yielded an empty data key and tripped the fail-closed
+    "refusing unencrypted backup" guard on every job — even though mothership
+    was issuing the key correctly."""
+
+    def test_data_key_reaches_execute_backup(self, monkeypatch, tmp_path):
+        from sentinel import cli
+        from sentinel.config import Config
+        import sentinel.backup as backup_mod
+
+        config = Config()
+        config.server_url = "https://mothership.example.com"
+        config.backup.workdir = str(tmp_path / "work")
+
+        # The real mothership response shape (job + top-level upload with nested encryption).
+        response = {
+            "job": {"id": "job-1", "job_type": "daily", "requested_at": None},
+            "upload": {
+                "strategy": "presigned_post",
+                "provider": "seeweb_cos",
+                "object_key": "ilai-backups/x/2026/11/30/job-1.tar.gz.enc",
+                "encryption": {
+                    "plaintext_data_key": "AAAA-B64-DEK",
+                    "wrapped_data_key": "WRAPPED-B64",
+                },
+            },
+        }
+
+        seen = {}
+
+        class FakeClient:
+            def __init__(self, server_url, token):
+                self.server_url = server_url
+                self.token = token
+
+            def claim_backup_job(self):
+                return response
+
+            def complete_backup_job(self, job_id, **kwargs):
+                seen["completed"] = (job_id, kwargs)
+
+        def fake_execute_backup(client, config, job, upload, encryption):
+            seen["job"] = job
+            seen["upload"] = upload
+            seen["encryption"] = encryption
+            return {"status": "success", "size_bytes": 1, "files_backed_up": 1,
+                    "object_key": upload["object_key"]}
+
+        monkeypatch.setattr(cli, "SentinelClient", FakeClient)
+        # _backup_tick does `from .backup import execute_backup`, so patch the source
+        # module (sentinel.backup), not the cli attribute.
+        monkeypatch.setattr(backup_mod, "execute_backup", fake_execute_backup)
+
+        cli._backup_tick(FakeClient("https://mothership.example.com", "tok"), config)
+
+        # The data key must have arrived intact — not an empty dict.
+        assert seen["encryption"]["plaintext_data_key"] == "AAAA-B64-DEK"
+        assert seen["encryption"]["wrapped_data_key"] == "WRAPPED-B64"
+        # The top-level upload (strategy + object_key) must have been passed through.
+        assert seen["upload"]["strategy"] == "presigned_post"
+        assert seen["upload"]["object_key"].endswith(".tar.gz.enc")
+        # Completion was reported for the right job.
+        assert seen["completed"][0] == "job-1"
+
+    def test_no_upload_still_refuses(self, monkeypatch, tmp_path):
+        """A job with no upload/encryption (old mothership) must be refused,
+        not crash — the fail-closed guard stays intact."""
+        from sentinel import cli
+        from sentinel.config import Config
+        from sentinel.backup import BackupError
+        import sentinel.backup as backup_mod
+
+        config = Config()
+        config.server_url = "https://mothership.example.com"
+        config.backup.workdir = str(tmp_path / "work")
+
+        # Old mothership shape: only the inner job, no upload, no encryption.
+        response = {"job": {"id": "job-2", "job_type": "daily", "requested_at": None}}
+
+        completed = {}
+
+        class FakeClient:
+            def __init__(self, server_url, token):
+                self.server_url = server_url
+                self.token = token
+
+            def claim_backup_job(self):
+                return response
+
+            def complete_backup_job(self, job_id, **kwargs):
+                completed["job"] = job_id
+                completed["status"] = kwargs.get("status")
+
+        def fake_execute_backup(client, config, job, upload, encryption):
+            if not encryption.get("plaintext_data_key"):
+                raise BackupError("mothership did not issue a data key — refusing unencrypted backup")
+            return {"status": "success", "size_bytes": 0, "files_backed_up": 0,
+                    "object_key": "x"}
+
+        monkeypatch.setattr(cli, "SentinelClient", FakeClient)
+        monkeypatch.setattr(backup_mod, "execute_backup", fake_execute_backup)
+
+        cli._backup_tick(FakeClient("https://mothership.example.com", "tok"), config)
+
+        # Refused and reported as failed — not crashed.
+        assert completed["job"] == "job-2"
+        assert completed["status"] == "failed"
 
 
 class TestCLIIntegration:

@@ -122,6 +122,31 @@ class TestBuildArchive:
         assert any(n.startswith(".hermes/") for n in names)
         assert any("device.token" in n for n in names)
 
+    def test_excludes_cache_subtrees(self, tmp_path, monkeypatch):
+        # Regression: tarfile.add(excludes=) does not prune subtrees, so the
+        # old EXCLUDES list silently included ~/.hermes/cache/** (10+ GB of
+        # uv/playwright caches on a dev box). Component matching must prune.
+        fake_home = tmp_path / "home"
+        (fake_home / ".hermes" / "cache" / "uv" / "archive-v0").mkdir(parents=True)
+        (fake_home / ".hermes" / "cache" / "uv" / "archive-v0" / "big.bin").write_bytes(b"0" * 1024)
+        (fake_home / ".hermes" / "cache" / "images").mkdir(parents=True)
+        (fake_home / ".hermes" / "profiles" / "default").mkdir(parents=True)
+        (fake_home / ".hermes" / "profiles" / "default" / "MEMORY.md").write_text("m")
+        (fake_home / ".hermes" / "bot-desktop" / "state.json").write_bytes(b"{}")
+        (fake_home / ".hermes" / ".curator_backups" / "old.tar.gz").write_bytes(b"x")
+
+        monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+
+        archive, _ = build_archive(tmp_path / "work")
+        with tarfile.open(archive, "r:gz") as tar:
+            names = tar.getnames()
+        # The big cache tree and non-recovery state must be absent…
+        assert not any("/cache/" in n for n in names), names
+        assert not any("bot-desktop" in n for n in names)
+        assert not any(".curator_backups" in n for n in names)
+        # …but real recovery state survives.
+        assert any(n.endswith("MEMORY.md") for n in names)
+
     def test_nothing_to_backup_raises(self, tmp_path, monkeypatch):
         fake_home = tmp_path / "empty"
         fake_home.mkdir()

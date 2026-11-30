@@ -132,7 +132,9 @@ class TestBuildArchive:
         (fake_home / ".hermes" / "cache" / "images").mkdir(parents=True)
         (fake_home / ".hermes" / "profiles" / "default").mkdir(parents=True)
         (fake_home / ".hermes" / "profiles" / "default" / "MEMORY.md").write_text("m")
+        (fake_home / ".hermes" / "bot-desktop").mkdir()
         (fake_home / ".hermes" / "bot-desktop" / "state.json").write_bytes(b"{}")
+        (fake_home / ".hermes" / ".curator_backups").mkdir()
         (fake_home / ".hermes" / ".curator_backups" / "old.tar.gz").write_bytes(b"x")
 
         monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))

@@ -7,8 +7,9 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import io
 import secrets
-import tarfile
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -23,21 +24,36 @@ from sentinel.backup import (
 )
 
 
+def _fake_hermes_bin(tmp_path: Path, hermes_root: Path) -> Path:
+    """Write a fake ``hermes`` CLI that zips *hermes_root* like ``hermes backup``.
+
+    The real CLI walks ``~/.hermes`` with its own exclusion policy; the fake
+    only needs to produce a plausible zip so the pipeline (append, encrypt,
+    upload) is exercised end-to-end without a real Hermes install.
+    """
+    script = tmp_path / "hermes"
+    script.write_text(
+        "#!/usr/bin/env python3\n"
+        "import os, sys, zipfile\n"
+        "args = sys.argv[1:]\n"
+        "assert args[0] == 'backup' and args[1] == '-o' and args[3] == '-k' and args[4] == '0', args\n"
+        "out = args[2]\n"
+        f"root = {str(hermes_root)!r}\n"
+        "with zipfile.ZipFile(out, 'w', zipfile.ZIP_DEFLATED) as zf:\n"
+        "    for dirpath, dirnames, filenames in os.walk(root):\n"
+        "        base = os.path.relpath(dirpath, root)\n"
+        "        for name in filenames:\n"
+        f"            arcname = ('' if base == '.' else base + '/') + name\n"
+        "            zf.write(os.path.join(dirpath, name), arcname)\n"
+        "print('backup ok')\n"
+    )
+    script.chmod(0o755)
+    return script
+
+
 @pytest.fixture
 def dek_b64() -> str:
     return base64.b64encode(secrets.token_bytes(32)).decode()
-
-
-def _make_archive(path: Path, contents: dict[str, str]) -> Path:
-    """Write a small tar.gz with the given {relpath: content} mapping."""
-    with tarfile.open(path, "w:gz") as tar:
-        for rel, content in contents.items():
-            data = content.encode()
-            import io
-            info = tarfile.TarInfo(rel)
-            info.size = len(data)
-            tar.addfile(info, io.BytesIO(data))
-    return path
 
 
 class TestEncryptStream:
@@ -113,52 +129,90 @@ class TestBuildArchive:
         monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
 
         workdir = tmp_path / "work"
-        archive, size = build_archive(workdir)
+        archive, size = build_archive(workdir, hermes_bin=str(_fake_hermes_bin(tmp_path, fake_home / ".hermes")))
         assert archive.exists() and size > 0
 
-        with tarfile.open(archive, "r:gz") as tar:
-            names = tar.getnames()
-        # Arcnames are relative to the fake home, restorable 1:1.
-        assert any(n.startswith(".hermes/") for n in names)
-        assert any("device.token" in n for n in names)
+        with zipfile.ZipFile(archive) as zf:
+            names = zf.namelist()
+        # Hermes state is at the zip root (hermes import restores it to ~/.hermes).
+        assert any(n == "config.yaml" or n.startswith("profiles/") for n in names)
+        # Sentinel device state is appended under the ilai-sentinel/ prefix.
+        assert any(n.startswith("ilai-sentinel/") and "device.token" in n for n in names)
 
-    def test_excludes_cache_subtrees(self, tmp_path, monkeypatch):
-        # Regression: tarfile.add(excludes=) does not prune subtrees, so the
-        # old EXCLUDES list silently included ~/.hermes/cache/** (10+ GB of
-        # uv/playwright caches on a dev box). Component matching must prune.
+    def test_sentinel_state_walk_is_recursive(self, tmp_path, monkeypatch):
+        # Regression: the stage-2 walk must descend into subdirs — the first
+        # cut only wrote top-level files of each sentinel state dir.
         fake_home = tmp_path / "home"
-        (fake_home / ".hermes" / "cache" / "uv" / "archive-v0").mkdir(parents=True)
-        (fake_home / ".hermes" / "cache" / "uv" / "archive-v0" / "big.bin").write_bytes(b"0" * 1024)
-        (fake_home / ".hermes" / "cache" / "images").mkdir(parents=True)
-        (fake_home / ".hermes" / "profiles" / "default").mkdir(parents=True)
-        (fake_home / ".hermes" / "profiles" / "default" / "MEMORY.md").write_text("m")
-        (fake_home / ".hermes" / "bot-desktop").mkdir()
-        (fake_home / ".hermes" / "bot-desktop" / "state.json").write_bytes(b"{}")
-        (fake_home / ".hermes" / ".curator_backups").mkdir()
-        (fake_home / ".hermes" / ".curator_backups" / "old.tar.gz").write_bytes(b"x")
+        (fake_home / ".hermes").mkdir(parents=True)
+        (fake_home / ".local" / "share" / "ilai-sentinel" / "state").mkdir(parents=True)
+        (fake_home / ".local" / "share" / "ilai-sentinel" / "device.token").write_text("tok")
+        (fake_home / ".local" / "share" / "ilai-sentinel" / "state" / "nested.json").write_text("{}")
+        (fake_home / ".local" / "share" / "ilai-sentinel" / "backups").mkdir()
+        (fake_home / ".local" / "share" / "ilai-sentinel" / "backups" / "old.tar.gz").write_bytes(b"x")
 
         monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
 
-        archive, _ = build_archive(tmp_path / "work")
-        with tarfile.open(archive, "r:gz") as tar:
-            names = tar.getnames()
-        # The big cache tree and non-recovery state must be absent…
-        assert not any("/cache/" in n for n in names), names
-        assert not any("bot-desktop" in n for n in names)
-        assert not any(".curator_backups" in n for n in names)
-        # …but real recovery state survives.
-        assert any(n.endswith("MEMORY.md") for n in names)
+        archive, _ = build_archive(
+            tmp_path / "work", hermes_bin=str(_fake_hermes_bin(tmp_path, fake_home / ".hermes"))
+        )
+        with zipfile.ZipFile(archive) as zf:
+            names = zf.namelist()
+        assert any(n.endswith("device.token") for n in names)
+        assert any(n.endswith("state/nested.json") for n in names), names
+        # Local snapshot dir is excluded from the device-state append.
+        assert not any("backups/" in n for n in names)
+
+    def test_hermes_incomplete_fails_job(self, tmp_path, monkeypatch):
+        # hermes backup exits 1 when some files could not be added (partial
+        # zip kept for manual restore). Sentinel must fail the job, not ship.
+        fake_home = tmp_path / "home"
+        (fake_home / ".hermes").mkdir(parents=True)
+        monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+
+        bad_bin = tmp_path / "hermes-bad"
+        bad_bin.write_text(
+            "#!/usr/bin/env python3\n"
+            "import sys\n"
+            "open(sys.argv[3], 'w').write('partial')\n"
+            "print('Backup incomplete: 1 file(s) could not be added', file=sys.stderr)\n"
+            "sys.exit(1)\n"
+        )
+        bad_bin.chmod(0o755)
+
+        with pytest.raises(BackupError, match="incomplete"):
+            build_archive(tmp_path / "work", hermes_bin=str(bad_bin))
+        # No archive left behind.
+        assert list((tmp_path / "work").glob("*.zip")) == []
+
+    def test_hermes_busy_fails_job(self, tmp_path, monkeypatch):
+        fake_home = tmp_path / "home"
+        (fake_home / ".hermes").mkdir(parents=True)
+        monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+
+        busy_bin = tmp_path / "hermes-busy"
+        busy_bin.write_text(
+            "#!/usr/bin/env python3\n"
+            "import sys\n"
+            "print('another backup is running', file=sys.stderr)\n"
+            "sys.exit(2)\n"
+        )
+        busy_bin.chmod(0o755)
+
+        with pytest.raises(BackupError, match="already running"):
+            build_archive(tmp_path / "work", hermes_bin=str(busy_bin))
 
     def test_nothing_to_backup_raises(self, tmp_path, monkeypatch):
         fake_home = tmp_path / "empty"
         fake_home.mkdir()
         monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
         with pytest.raises(BackupError, match="nothing to back up"):
-            build_archive(tmp_path / "work")
+            build_archive(tmp_path / "work", hermes_bin="/nonexistent/hermes")
 
     def test_files_counted(self, tmp_path):
-        a = tmp_path / "a.tar.gz"
-        _make_archive(a, {"x.txt": "x", "y.txt": "y"})
+        a = tmp_path / "a.zip"
+        with zipfile.ZipFile(a, "w") as zf:
+            zf.writestr("x.txt", "x")
+            zf.writestr("y.txt", "y")
         assert _count_files(a) == 2
 
     def test_sha256_matches_hashlib(self, tmp_path):
@@ -224,7 +278,12 @@ class TestExecuteBackup:
 
         fake_home = tmp_path / "home"
         (fake_home / ".hermes").mkdir(parents=True)
+        (fake_home / ".hermes" / "marker.txt").write_text("x")
         monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+
+        config = Config()
+        config.backup.workdir = str(tmp_path / "work")
+        config.backup.hermes_bin = str(_fake_hermes_bin(tmp_path, fake_home / ".hermes"))
 
         class FakeClient:
             server_url = "https://mothership.example.com"
@@ -233,7 +292,7 @@ class TestExecuteBackup:
         with pytest.raises(BackupError, match="data key"):
             execute_backup(
                 FakeClient(),
-                Config(),
+                config,
                 {"id": "j1"},
                 {"strategy": "presigned_post", "url": "https://x", "fields": {}, "object_key": "k"},
                 {},  # no encryption payload
@@ -252,6 +311,7 @@ class TestExecuteBackup:
 
         config = Config()
         config.backup.workdir = str(tmp_path / "work")
+        config.backup.hermes_bin = str(_fake_hermes_bin(tmp_path, fake_home / ".hermes"))
 
         uploaded: dict = {}
 
@@ -270,7 +330,7 @@ class TestExecuteBackup:
                 "strategy": "presigned_post",
                 "url": "https://bucket.example.com",
                 "fields": {},
-                "object_key": "ilai-backups/j2.tar.gz.enc",
+                "object_key": "ilai-backups/j2.zip.enc",
             },
             {"plaintext_data_key": dek_b64, "wrapped_data_key": wrapped},
         )
@@ -279,14 +339,12 @@ class TestExecuteBackup:
         assert payload["encryption"] == "aes-256-gcm-envelope"
         assert payload["wrapped_data_key"] == wrapped
         assert payload["dek_nonce"]
-        assert uploaded["key"] == "ilai-backups/j2.tar.gz.enc"
+        assert uploaded["key"] == "ilai-backups/j2.zip.enc"
         assert payload["size_bytes"] == len(uploaded["bytes"])
         assert payload["checksum_sha256"] == hashlib.sha256(uploaded["bytes"]).hexdigest()
 
         # The uploaded blob is encrypted: decrypt it with the DEK and verify
         # the archive content is inside. Format: nonce(12) || ct || tag(16).
-        import io
-
         blob = uploaded["bytes"]
         nonce = blob[:12]
         ct_with_tag = blob[12:]
@@ -294,10 +352,13 @@ class TestExecuteBackup:
 
         aead = AESGCM(_b64.b64decode(dek_b64))
         out = aead.decrypt(nonce, ct_with_tag, None)
-        tar = tarfile.open(fileobj=io.BytesIO(out), mode="r:gz")
-        names = tar.getnames()
+        with zipfile.ZipFile(io.BytesIO(out)) as zf:
+            names = zf.namelist()
         assert any("marker.txt" in n for n in names)
 
         # No plaintext or ciphertext left on disk.
-        leftovers = list(Path(config.backup.workdir).glob("*.tar.gz*"))
+        leftovers = [
+            p for p in Path(config.backup.workdir).iterdir()
+            if p.name.endswith((".zip", ".enc"))
+        ]
         assert leftovers == []

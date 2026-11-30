@@ -5,10 +5,10 @@
 
 Executes a backup job fetched from Mothership:
 
-1. ``build_archive`` — tar.gz of the ILAI user's ``~/.hermes`` (all profiles,
-   skills, memory, cron, keys, tokens) plus the Sentinel device token and
-   config. Model weights and virtualenvs are excluded (re-downloadable /
-   bulky).
+1. ``build_archive`` — shells out to ``hermes backup`` (the Hermes CLI's own
+   documented backup: WAL-safe SQLite snapshot, all profiles, skills,
+   memory, cron, keys, sessions) and extends the resulting zip with the
+   Sentinel device token/config, which live outside ``~/.hermes``.
 2. ``encrypt_stream`` — AES-256-GCM with the per-job data key issued by
    Mothership (``upload.encryption.plaintext_data_key``). The archive is
    streamed in chunks so multi-GB backups don't need RAM headroom.
@@ -31,7 +31,6 @@ import io
 import logging
 import os
 import secrets
-import tarfile
 import time
 from pathlib import Path
 from typing import IO
@@ -47,12 +46,9 @@ GCM_NONCE_SIZE = 12  # 96-bit, NIST recommended
 # content-length-range condition).
 MAX_OBJECT_BYTES = 50 * 1024 * 1024 * 1024
 
-# Paths inside the archive are relative to the source directory.
-HERMES_DIRS = [
-    # The whole Hermes distribution state: profiles, skills, memory, cron,
-    # keys, sessions, config.
-    ".hermes",
-    # Sentinel state (device token, config, offline queue).
+# Sentinel state dirs (outside ~/.hermes) appended to the archive by
+# ``build_archive`` — the device identity must survive a restore.
+SENTINEL_STATE_DIRS = [
     ".local/share/ilai-sentinel",
     ".config/ilai-sentinel",
 ]
@@ -105,6 +101,35 @@ class BackupError(RuntimeError):
     """Backup execution failed (archive, encryption, or upload)."""
 
 
+def _find_hermes_binary() -> str:
+    """Locate the ``hermes`` CLI used to build the archive.
+
+    Resolution order: ``config.yaml`` ``[backup] hermes_bin`` (set on
+    non-interactive boxes), then ``shutil.which("hermes")``. Raises
+    BackupError when neither resolves.
+    """
+    import shutil
+
+    from .config import load_config
+
+    try:
+        cfg = load_config(None)
+        hermes_bin = getattr(cfg.backup, "hermes_bin", "") or ""
+    except Exception:
+        hermes_bin = ""
+    if hermes_bin:
+        if Path(hermes_bin).is_file():
+            return hermes_bin
+        raise BackupError(f"configured hermes_bin not found: {hermes_bin}")
+    found = shutil.which("hermes")
+    if found:
+        return found
+    raise BackupError(
+        "hermes binary not found — set [backup] hermes_bin in sentinel.toml "
+        "or put 'hermes' on PATH"
+    )
+
+
 def _load_storage_config() -> dict | None:
     """Read object-storage credentials from the environment.
 
@@ -132,69 +157,91 @@ def _load_storage_config() -> dict | None:
     return None
 
 
-def _source_dirs() -> list[Path]:
-    home = Path.home()
-    dirs = []
-    for rel in HERMES_DIRS:
-        p = home / rel
-        if p.exists():
-            dirs.append(p)
-    return dirs
+def build_archive(workdir: Path, hermes_bin: str | None = None) -> tuple[Path, int]:
+    """Create the backup archive. Returns (path, size_bytes).
 
+    Two stages:
 
-def _add_recursive(tar: "tarfile.TarFile", root: Path, arcname: str) -> None:
-    """Add *root* to *tar* (arcname relative to $HOME), honoring EXCLUDES.
+    1. ``hermes backup -o <hermes_zip>`` — the Hermes CLI walks ``~/.hermes``
+       with its own maintained exclusion policy (WAL-safe SQLite snapshot,
+       all profiles, browser profiles / caches / models / sidecars excluded)
+       and writes ``hermes-backup-<ts>.zip``. This is the documented
+       counterpart of ``hermes import`` on restore.
+    2. The archive zip is extended (``zipfile`` append mode) with the
+       Sentinel device state (``.local/share/ilai-sentinel``: device token,
+       offline queue) and config (``.config/ilai-sentinel``) under the
+       ``ilai-sentinel/`` prefix. Those live outside ``~/.hermes`` so
+       ``hermes backup`` doesn't see them, and the device identity must
+       survive a restore.
 
-    tarfile's ``add(excludes=)`` does not prune directory *subtrees* — an
-    excluded dir is skipped as a top-level entry only, so ``**/cache``-style
-    patterns silently included everything underneath. We walk ourselves and
-    prune by component instead.
+    Raises BackupError when nothing exists to back up or the archive is
+    incomplete (``hermes backup`` exits 1 and keeps the zip for partial
+    restore — we fail the job rather than ship a known-partial backup).
     """
-    for dirpath, dirnames, filenames in os.walk(root):
-        # rel = path of this dir relative to *root* (for exclusion matching).
-        rel = Path(dirpath).relative_to(root) if dirpath != str(root) else Path(".")
-        if _is_excluded(rel):
-            dirnames[:] = []
-            continue
-        dirnames[:] = [d for d in dirnames if not _is_excluded(rel / d)]
-        for name in sorted(filenames):
-            fp = rel / name
-            if _is_excluded(fp):
-                continue
-            # Absolute source path, arcname relative to the source root.
-            tar.add(str(Path(dirpath) / name),
-                    arcname=(Path(arcname) / name).as_posix(),
-                    recursive=False)
+    import subprocess
+    import zipfile
 
+    hermes_dir = Path.home() / ".hermes"
+    if not hermes_dir.exists():
+        raise BackupError(f"nothing to back up: {hermes_dir} does not exist")
 
-def build_archive(workdir: Path) -> tuple[Path, int]:
-    """Create the tar.gz archive. Returns (path, size_bytes).
-
-    Raises BackupError when nothing exists to back up.
-    """
-    sources = _source_dirs()
-    if not sources:
-        raise BackupError(
-            "nothing to back up: no ~/.hermes or sentinel state found "
-            f"(home={Path.home()})"
-        )
-
+    hermes_bin = hermes_bin or _find_hermes_binary()
     workdir.mkdir(parents=True, exist_ok=True)
     timestamp = time.strftime("%Y%m%d-%H%M%S")
-    archive_path = workdir / f"ilai-backup-{timestamp}.tar.gz"
+    hermes_zip = workdir / f"hermes-backup-{timestamp}.zip"
 
-    # Tar via the stdlib (portable, no root needed). We add each source dir
-    # by its top-level name so the archive is restorable at $HOME.
-    with tarfile.open(archive_path, "w:gz") as tar:
-        for src in sources:
-            arcname = src.relative_to(Path.home()).as_posix()
-            _add_recursive(tar, src, arcname)
+    logger.info("Running hermes backup: %s backup -o %s", hermes_bin, hermes_zip)
+    proc = subprocess.run(
+        [hermes_bin, "backup", "-o", str(hermes_zip), "-k", "0"],
+        capture_output=True,
+        text=True,
+        timeout=3600,
+    )
+    tail = (proc.stdout or "")[-500:] + (proc.stderr or "")[-500:]
+    if proc.returncode == 2:
+        raise BackupError("another hermes backup is already running")
+    if proc.returncode == 1:
+        hermes_zip.unlink(missing_ok=True)
+        raise BackupError(f"hermes backup incomplete (exit 1): {tail}")
+    if proc.returncode != 0:
+        hermes_zip.unlink(missing_ok=True)
+        raise BackupError(f"hermes backup failed (exit {proc.returncode}): {tail}")
+    if not hermes_zip.exists() or hermes_zip.stat().st_size == 0:
+        raise BackupError(f"hermes backup produced no output: {tail}")
+
+    # Stage 2: append sentinel device state + config under ilai-sentinel/.
+    sentinel_members = 0
+    for rel in SENTINEL_STATE_DIRS:
+        src = Path.home() / rel
+        if not src.exists():
+            continue
+        prefix = f"ilai-sentinel/{rel.lstrip('/')}"
+        with zipfile.ZipFile(hermes_zip, "a", zipfile.ZIP_DEFLATED) as zf:
+            for dirpath, dirnames, filenames in os.walk(src):
+                base = Path(dirpath)
+                dirnames[:] = [d for d in dirnames if not _is_excluded(Path(d))]
+                for name in sorted(filenames):
+                    fp = base / name
+                    if not fp.is_file() or _is_excluded(Path(name)):
+                        continue
+                    if fp.stat().st_size > MAX_OBJECT_BYTES:
+                        continue
+                    arcname = (prefix + "/" + base.relative_to(src).as_posix() + "/" + name
+                               if base != src else prefix + "/" + name)
+                    zf.write(fp, arcname=arcname)
+                    sentinel_members += 1
+
+    archive_path = workdir / f"ilai-backup-{timestamp}.zip"
+    hermes_zip.replace(archive_path)
 
     size = archive_path.stat().st_size
     if size > MAX_OBJECT_BYTES:
         archive_path.unlink(missing_ok=True)
         raise BackupError(f"archive too large: {size} bytes > {MAX_OBJECT_BYTES}")
-    logger.info("Archive created: %s (%d bytes)", archive_path, size)
+    logger.info(
+        "Archive created: %s (%d bytes, %d sentinel members)",
+        archive_path, size, sentinel_members,
+    )
     return archive_path, size
 
 
@@ -253,8 +300,10 @@ def _sha256(path: Path) -> str:
 
 def _count_files(archive_path: Path) -> int:
     try:
-        with tarfile.open(archive_path, "r:gz") as tar:
-            return sum(1 for m in tar.getmembers() if m.isfile())
+        import zipfile
+
+        with zipfile.ZipFile(archive_path, "r") as zf:
+            return sum(1 for info in zf.infolist() if not info.is_dir())
     except Exception:
         return 0
 
@@ -307,12 +356,12 @@ def execute_backup(
     """
     started = time.time()
     workdir = Path(config.backup.workdir)
-    archive_path, size = build_archive(workdir)
+    data_key = encryption.get("plaintext_data_key", "")
+    if not data_key:
+        raise BackupError("mothership did not issue a data key — refusing unencrypted backup")
+    archive_path, size = build_archive(workdir, hermes_bin=config.backup.hermes_bin or None)
     ciphertext_path = workdir / (archive_path.name + ".enc")
     try:
-        data_key = encryption.get("plaintext_data_key", "")
-        if not data_key:
-            raise BackupError("mothership did not issue a data key — refusing unencrypted backup")
         wrapped_key = encryption.get("wrapped_data_key", "")
         nonce_hex = encrypt_stream(archive_path, ciphertext_path, data_key)
 

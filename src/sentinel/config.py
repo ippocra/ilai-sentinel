@@ -47,6 +47,10 @@ class QueueConfig:
 @dataclass
 class BackupConfig:
     workdir: str = os.path.join(Path.home(), ".local/share/ilai-sentinel/backups")
+    # Path to the ``hermes`` CLI used to build the archive (``hermes backup``).
+    # Empty = resolved from PATH at runtime. Set on boxes where the CLI lives
+    # outside the daemon's PATH (e.g. a venv bin dir).
+    hermes_bin: str = ""
 
 
 @dataclass
@@ -163,6 +167,8 @@ def load_config(config_path: str | None = None) -> Config:
     if "backup" in toml_data and isinstance(toml_data["backup"], dict):
         if "workdir" in toml_data["backup"]:
             config.backup.workdir = toml_data["backup"]["workdir"]
+        if "hermes_bin" in toml_data["backup"]:
+            config.backup.hermes_bin = toml_data["backup"]["hermes_bin"]
 
     # Environment variables override everything
     config.server_url = os.environ.get("SENTINEL_SERVER_URL", config.server_url)

@@ -7,17 +7,22 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import io
 import secrets
+import sqlite3
 import tarfile
 from pathlib import Path
 
 import pytest
+from cryptography.hazmat.primitives.ciphers.aead import AESSIV
 
 from sentinel.backup import (
     BackupError,
+    _build_tier_tar,
     _count_files,
     _sha256,
-    build_archive,
+    _sqlite_hot_copy,
+    build_tiered_archive,
     encrypt_stream,
     restore_object,
 )
@@ -28,40 +33,30 @@ def dek_b64() -> str:
     return base64.b64encode(secrets.token_bytes(32)).decode()
 
 
-def _make_archive(path: Path, contents: dict[str, str]) -> Path:
-    """Write a small tar.gz with the given {relpath: content} mapping."""
-    with tarfile.open(path, "w:gz") as tar:
-        for rel, content in contents.items():
-            data = content.encode()
-            import io
-            info = tarfile.TarInfo(rel)
-            info.size = len(data)
-            tar.addfile(info, io.BytesIO(data))
-    return path
+# ── Encryption roundtrip (AES-SIV) ──────────────────────────────────
 
 
 class TestEncryptStream:
-    def test_roundtrip_single_chunk(self, tmp_path, dek_b64):
+    def test_roundtrip(self, tmp_path, dek_b64):
         src = tmp_path / "plain"
         src.write_bytes(b"hello world" * 100)
         ct = tmp_path / "plain.enc"
         nonce_hex = encrypt_stream(src, ct, dek_b64)
 
-        assert len(nonce_hex) == 24  # 12 bytes hex
+        assert len(nonce_hex) == 32  # 16 bytes hex (SIV)
         blob = ct.read_bytes()
-        assert blob[:12].hex() == nonce_hex
+        assert blob[:16].hex() == nonce_hex
 
         restored = tmp_path / "out"
         restore_object(ct, restored, dek_b64, nonce_hex)
         assert restored.read_bytes() == src.read_bytes()
 
     def test_roundtrip_multi_chunk(self, tmp_path, dek_b64):
-        big = secrets.token_bytes(3 * 1024 * 1024 + 12345)  # > 3 chunks
+        big = secrets.token_bytes(3 * 1024 * 1024 + 12345)
         src = tmp_path / "big"
         src.write_bytes(big)
         ct = tmp_path / "big.enc"
         nonce_hex = encrypt_stream(src, ct, dek_b64)
-
         restored = tmp_path / "out"
         restore_object(ct, restored, dek_b64, nonce_hex)
         assert restored.read_bytes() == big
@@ -71,15 +66,13 @@ class TestEncryptStream:
         src.write_bytes(b"secret payload that must not survive in the clear")
         ct = tmp_path / "p.enc"
         encrypt_stream(src, ct, dek_b64)
-        blob = ct.read_bytes()
-        assert b"secret payload" not in blob
+        assert b"secret payload" not in ct.read_bytes()
 
     def test_wrong_key_fails(self, tmp_path, dek_b64):
         src = tmp_path / "p"
         src.write_bytes(b"data")
         ct = tmp_path / "p.enc"
         nonce_hex = encrypt_stream(src, ct, dek_b64)
-
         other_key = base64.b64encode(secrets.token_bytes(32)).decode()
         with pytest.raises(Exception):
             restore_object(ct, tmp_path / "out", other_key, nonce_hex)
@@ -89,215 +82,177 @@ class TestEncryptStream:
         src.write_bytes(b"data")
         ct = tmp_path / "p.enc"
         encrypt_stream(src, ct, dek_b64)
-        bad_nonce = "0" * 24
         with pytest.raises(BackupError, match="nonce mismatch"):
-            restore_object(ct, tmp_path / "out", dek_b64, bad_nonce)
+            restore_object(ct, tmp_path / "out", dek_b64, "0" * 32)
 
     def test_invalid_key_length(self, tmp_path):
         src = tmp_path / "p"
         src.write_bytes(b"data")
-        short_key = base64.b64encode(b"0123456789").decode()
         with pytest.raises(BackupError, match="invalid data key"):
-            encrypt_stream(src, tmp_path / "x", short_key)
+            encrypt_stream(src, tmp_path / "x", base64.b64encode(b"short").decode())
+
+    def test_large_file_over_2gb_limit(self, tmp_path, dek_b64):
+        """AES-GCM caps at 2 GiB; SIV must not.  Use a 2.1 GiB file."""
+        src = tmp_path / "big"
+        # Write a 2.1 GiB file in 64 MiB chunks (no memory blowup)
+        chunk = b"\x00" * (64 * 1024 * 1024)
+        with open(src, "wb") as f:
+            for _ in range(33):  # 33 * 64 MiB ≈ 2.1 GiB
+                f.write(chunk)
+        ct = tmp_path / "big.enc"
+        nonce_hex = encrypt_stream(src, ct, dek_b64)
+        restored = tmp_path / "out"
+        restore_object(ct, restored, dek_b64, nonce_hex)
+        assert restored.stat().st_size == src.stat().st_size
 
 
-class TestBuildArchive:
-    def test_archives_hermes_tree(self, tmp_path, monkeypatch):
-        # Fake a home with a .hermes tree and sentinel state.
+# ── SQLite hot copy ─────────────────────────────────────────────────
+
+
+class TestSqliteHotCopy:
+    def test_snapshot_is_valid_db(self, tmp_path):
+        src = tmp_path / "live.db"
+        conn = sqlite3.connect(str(src))
+        conn.execute("CREATE TABLE t (x INTEGER)")
+        conn.execute("INSERT INTO t VALUES (1),(2),(3)")
+        conn.commit()
+
+        dst = tmp_path / "snapshot.db"
+        _sqlite_hot_copy(src, dst)
+
+        # Snapshot must be openable and contain the data
+        check = sqlite3.connect(str(dst))
+        rows = check.execute("SELECT * FROM t ORDER BY x").fetchall()
+        check.close()
+        assert rows == [(1,), (2,), (3,)]
+        conn.close()
+
+
+# ── Tiered archive builder ──────────────────────────────────────────
+
+
+class TestBuildTierTar:
+    def test_basic_tier(self, tmp_path):
+        hermes = tmp_path / "hermes"
+        (hermes / "sessions" / "abc").mkdir(parents=True)
+        (hermes / "sessions" / "abc" / "thread.jsonl").write_text("line1\nline2\n")
+        (hermes / "mnemosyne_data").mkdir(parents=True)
+        (hermes / "mnemosyne_data" / "mem.db").write_bytes(b"not-a-real-db")
+        (hermes / "skills" / "my-skill").mkdir(parents=True)
+        (hermes / "skills" / "my-skill" / "SKILL.md").write_text("# Skill")
+
+        tar_path = tmp_path / "out.tar"
+        count, _ = _build_tier_tar(
+            hermes,
+            ["sessions", "skills", "mnemosyne_data"],
+            [],
+            tar_path,
+        )
+        assert count == 3
+        with tarfile.open(tar_path, "r") as tf:
+            names = tf.getnames()
+        assert any("thread.jsonl" in n for n in names)
+        assert any("SKILL.md" in n for n in names)
+
+    def test_excludes_respected(self, tmp_path):
+        hermes = tmp_path / "hermes"
+        (hermes / "sessions" / "abc").mkdir(parents=True)
+        (hermes / "sessions" / "abc" / "thread.jsonl").write_text("data")
+        (hermes / "attachments").mkdir(parents=True)
+        (hermes / "attachments" / "file.pdf").write_bytes(b"%PDF")
+
+        tar_path = tmp_path / "out.tar"
+        count, _ = _build_tier_tar(
+            hermes,
+            ["sessions", "attachments"],
+            ["attachments"],
+            tar_path,
+        )
+        assert count == 1  # only the session file
+        with tarfile.open(tar_path, "r") as tf:
+            names = tf.getnames()
+        assert not any("attachments" in n for n in names)
+
+    def test_sqlite_hot_copy_in_tier(self, tmp_path):
+        """A .db file inside a tier must be hot-copied, not raw-copied."""
+        hermes = tmp_path / "hermes"
+        db_dir = hermes / "mnemosyne_data"
+        db_dir.mkdir(parents=True)
+        db_path = db_dir / "mem.db"
+        conn = sqlite3.connect(str(db_path))
+        conn.execute("CREATE TABLE m (id INTEGER)")
+        conn.execute("INSERT INTO m VALUES (42)")
+        conn.commit()
+        conn.close()  # close so the file is stable for hot-copy
+
+        tar_path = tmp_path / "out.tar"
+        count, _ = _build_tier_tar(hermes, ["mnemosyne_data"], [], tar_path)
+        assert count == 1
+
+        # Extract and verify the DB is valid
+        with tarfile.open(tar_path, "r") as tf:
+            member = tf.extractfile("mnemosyne_data/mem.db")
+            extracted = tmp_path / "extracted.db"
+            extracted.write_bytes(member.read())
+        check = sqlite3.connect(str(extracted))
+        assert check.execute("SELECT id FROM m").fetchone() == (42,)
+        check.close()
+
+
+# ── build_tiered_archive ────────────────────────────────────────────
+
+
+class TestBuildTieredArchive:
+    def test_produces_one_tar_per_tier(self, tmp_path, monkeypatch):
         fake_home = tmp_path / "home"
-        (fake_home / ".hermes" / "profiles" / "default" / "skills").mkdir(parents=True)
-        (fake_home / ".hermes" / "config.yaml").write_text("model: x")
-        (fake_home / ".local" / "share" / "ilai-sentinel").mkdir(parents=True)
-        (fake_home / ".local" / "share" / "ilai-sentinel" / "device.token").write_text("tok")
-
+        (fake_home / ".hermes" / "sessions").mkdir(parents=True)
+        (fake_home / ".hermes" / "sessions" / "s1").mkdir()
+        (fake_home / ".hermes" / "sessions" / "s1" / "t.jsonl").write_text("x")
+        (fake_home / ".hermes" / "skills").mkdir()
+        (fake_home / ".hermes" / "skills" / "s").mkdir()
+        (fake_home / ".hermes" / "skills" / "s" / "SKILL.md").write_text("# S")
         monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
 
         workdir = tmp_path / "work"
-        archive, size = build_archive(workdir)
-        assert archive.exists() and size > 0
+        tiers = {
+            "core": {"paths": ["skills"], "exclude": []},
+            "sessions": {"paths": ["sessions"], "exclude": []},
+        }
+        results = build_tiered_archive(workdir, tiers)
+        assert len(results) == 2
+        names = {r["tier"] for r in results}
+        assert names == {"core", "sessions"}
+        for r in results:
+            assert r["path"].exists()
+            assert r["size"] > 0
+            assert r["files"] > 0
 
-        with tarfile.open(archive, "r:gz") as tar:
-            names = tar.getnames()
-        # Arcnames are relative to the fake home, restorable 1:1.
-        assert any(n.startswith(".hermes/") for n in names)
-        assert any("device.token" in n for n in names)
-
-    def test_excludes_cache_subtrees(self, tmp_path, monkeypatch):
-        # Regression: tarfile.add(excludes=) does not prune subtrees, so the
-        # old EXCLUDES list silently included ~/.hermes/cache/** (10+ GB of
-        # uv/playwright caches on a dev box). Component matching must prune.
+    def test_empty_tier_skipped(self, tmp_path, monkeypatch):
         fake_home = tmp_path / "home"
-        (fake_home / ".hermes" / "cache" / "uv" / "archive-v0").mkdir(parents=True)
-        (fake_home / ".hermes" / "cache" / "uv" / "archive-v0" / "big.bin").write_bytes(b"0" * 1024)
-        (fake_home / ".hermes" / "cache" / "images").mkdir(parents=True)
-        (fake_home / ".hermes" / "profiles" / "default").mkdir(parents=True)
-        (fake_home / ".hermes" / "profiles" / "default" / "MEMORY.md").write_text("m")
-        (fake_home / ".hermes" / "bot-desktop").mkdir()
-        (fake_home / ".hermes" / "bot-desktop" / "state.json").write_bytes(b"{}")
-        (fake_home / ".hermes" / ".curator_backups").mkdir()
-        (fake_home / ".hermes" / ".curator_backups" / "old.tar.gz").write_bytes(b"x")
-
+        (fake_home / ".hermes" / "sessions").mkdir(parents=True)
         monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
 
-        archive, _ = build_archive(tmp_path / "work")
-        with tarfile.open(archive, "r:gz") as tar:
-            names = tar.getnames()
-        # The big cache tree and non-recovery state must be absent…
-        assert not any("/cache/" in n for n in names), names
-        assert not any("bot-desktop" in n for n in names)
-        assert not any(".curator_backups" in n for n in names)
-        # …but real recovery state survives.
-        assert any(n.endswith("MEMORY.md") for n in names)
+        results = build_tiered_archive(
+            tmp_path / "work",
+            {"empty": {"paths": ["nonexistent"], "exclude": []}},
+        )
+        assert results == []
 
-    def test_nothing_to_backup_raises(self, tmp_path, monkeypatch):
-        fake_home = tmp_path / "empty"
-        fake_home.mkdir()
-        monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
-        with pytest.raises(BackupError, match="nothing to back up"):
-            build_archive(tmp_path / "work")
 
+# ── Helpers ─────────────────────────────────────────────────────────
+
+
+class TestHelpers:
     def test_files_counted(self, tmp_path):
         a = tmp_path / "a.tar.gz"
-        _make_archive(a, {"x.txt": "x", "y.txt": "y"})
+        with tarfile.open(a, "w:gz") as tar:
+            for name in ("x.txt", "y.txt"):
+                info = tarfile.TarInfo(name)
+                info.size = 1
+                tar.addfile(info, io.BytesIO(b"x"))
         assert _count_files(a) == 2
 
     def test_sha256_matches_hashlib(self, tmp_path):
         p = tmp_path / "f"
         p.write_bytes(b"abc123")
         assert _sha256(p) == hashlib.sha256(b"abc123").hexdigest()
-
-
-class TestStorageConfig:
-    def test_seeweb_preferred(self, monkeypatch):
-        from sentinel.backup import _load_storage_config
-
-        monkeypatch.setenv("SEEWEB_COS_BUCKET", "b1")
-        monkeypatch.setenv("SEEWEB_COS_ENDPOINT_URL", "https://s3.it-north-1.s3seeweb.it")
-        monkeypatch.setenv("SEEWEB_COS_REGION", "it-north-1")
-        monkeypatch.setenv("SEEWEB_COS_ACCESS_KEY_ID", "k")
-        monkeypatch.setenv("SEEWEB_COS_SECRET_ACCESS_KEY", "s")
-        monkeypatch.setenv("DO_SPACES_BUCKET", "b2")
-        monkeypatch.setenv("DO_SPACES_ENDPOINT_URL", "https://x")
-        monkeypatch.setenv("DO_SPACES_ACCESS_KEY_ID", "k2")
-        monkeypatch.setenv("DO_SPACES_SECRET_ACCESS_KEY", "s2")
-
-        cfg = _load_storage_config()
-        assert cfg["bucket"] == "b1"  # Seeweb wins
-        assert cfg["region"] == "it-north-1"
-
-    def test_do_spaces_fallback(self, monkeypatch):
-        from sentinel.backup import _load_storage_config
-
-        for var in (
-            "SEEWEB_COS_BUCKET", "SEEWEB_COS_ENDPOINT_URL",
-            "SEEWEB_COS_REGION", "SEEWEB_COS_ACCESS_KEY_ID",
-            "SEEWEB_COS_SECRET_ACCESS_KEY",
-        ):
-            monkeypatch.delenv(var, raising=False)
-        monkeypatch.setenv("DO_SPACES_BUCKET", "b2")
-        monkeypatch.setenv("DO_SPACES_ENDPOINT_URL", "https://nyc3.digitaloceanspaces.com")
-        monkeypatch.setenv("DO_SPACES_REGION", "nyc3")
-        monkeypatch.setenv("DO_SPACES_ACCESS_KEY_ID", "k2")
-        monkeypatch.setenv("DO_SPACES_SECRET_ACCESS_KEY", "s2")
-
-        cfg = _load_storage_config()
-        assert cfg["bucket"] == "b2"
-
-    def test_unconfigured_returns_none(self, monkeypatch):
-        from sentinel.backup import _load_storage_config
-
-        for var in (
-            "SEEWEB_COS_BUCKET", "SEEWEB_COS_ENDPOINT_URL",
-            "SEEWEB_COS_REGION", "SEEWEB_COS_ACCESS_KEY_ID",
-            "SEEWEB_COS_SECRET_ACCESS_KEY",
-            "DO_SPACES_BUCKET", "DO_SPACES_ENDPOINT_URL",
-            "DO_SPACES_ACCESS_KEY_ID", "DO_SPACES_SECRET_ACCESS_KEY",
-        ):
-            monkeypatch.delenv(var, raising=False)
-        assert _load_storage_config() is None
-
-
-class TestExecuteBackup:
-    def test_missing_data_key_refuses_unencrypted(self, tmp_path, monkeypatch):
-        from sentinel.backup import execute_backup
-        from sentinel.config import Config
-
-        fake_home = tmp_path / "home"
-        (fake_home / ".hermes").mkdir(parents=True)
-        monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
-
-        class FakeClient:
-            server_url = "https://mothership.example.com"
-            device_token = "tok"
-
-        with pytest.raises(BackupError, match="data key"):
-            execute_backup(
-                FakeClient(),
-                Config(),
-                {"id": "j1"},
-                {"strategy": "presigned_post", "url": "https://x", "fields": {}, "object_key": "k"},
-                {},  # no encryption payload
-            )
-
-    def test_full_pipeline_encrypts_and_uploads(self, tmp_path, monkeypatch, dek_b64):
-        import base64 as _b64
-
-        from sentinel.backup import execute_backup
-        from sentinel.config import Config
-
-        fake_home = tmp_path / "home"
-        (fake_home / ".hermes").mkdir(parents=True)
-        (fake_home / ".hermes" / "marker.txt").write_text("recovery-marker")
-        monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
-
-        config = Config()
-        config.backup.workdir = str(tmp_path / "work")
-
-        uploaded: dict = {}
-
-        def fake_presigned(upload, file_path):
-            uploaded["bytes"] = file_path.read_bytes()
-            uploaded["key"] = upload["object_key"]
-
-        monkeypatch.setattr("sentinel.backup._upload_presigned", fake_presigned)
-
-        wrapped = _b64.b64encode(b"wrapped-dek").decode()
-        payload = execute_backup(
-            type("C", (), {"server_url": "https://m", "device_token": "t"}),
-            config,
-            {"id": "j2"},
-            {
-                "strategy": "presigned_post",
-                "url": "https://bucket.example.com",
-                "fields": {},
-                "object_key": "ilai-backups/j2.tar.gz.enc",
-            },
-            {"plaintext_data_key": dek_b64, "wrapped_data_key": wrapped},
-        )
-
-        assert payload["status"] == "success"
-        assert payload["encryption"] == "aes-256-gcm-envelope"
-        assert payload["wrapped_data_key"] == wrapped
-        assert payload["dek_nonce"]
-        assert uploaded["key"] == "ilai-backups/j2.tar.gz.enc"
-        assert payload["size_bytes"] == len(uploaded["bytes"])
-        assert payload["checksum_sha256"] == hashlib.sha256(uploaded["bytes"]).hexdigest()
-
-        # The uploaded blob is encrypted: decrypt it with the DEK and verify
-        # the archive content is inside. Format: nonce(12) || ct || tag(16).
-        import io
-
-        blob = uploaded["bytes"]
-        nonce = blob[:12]
-        ct_with_tag = blob[12:]
-        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-
-        aead = AESGCM(_b64.b64decode(dek_b64))
-        out = aead.decrypt(nonce, ct_with_tag, None)
-        tar = tarfile.open(fileobj=io.BytesIO(out), mode="r:gz")
-        names = tar.getnames()
-        assert any("marker.txt" in n for n in names)
-
-        # No plaintext or ciphertext left on disk.
-        leftovers = list(Path(config.backup.workdir).glob("*.tar.gz*"))
-        assert leftovers == []

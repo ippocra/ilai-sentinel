@@ -12,7 +12,7 @@ Executes a backup job fetched from Mothership:
 2. ``encrypt_stream`` — AES-256-GCM with the per-job data key issued by
    Mothership (``upload.encryption.plaintext_data_key``). The archive is
    streamed in chunks so multi-GB backups don't need RAM headroom.
-3. ``upload`` — presigned POST straight to object storage (Seeweb COS) when
+3. ``upload`` — presigned PUT straight to object storage (Seeweb COS) when
    Mothership returned one, otherwise the Mothership API upload endpoint.
 
 Security: the plaintext DEK is held in process memory for the duration of
@@ -43,8 +43,8 @@ logger = logging.getLogger(__name__)
 
 CHUNK_SIZE = 1024 * 1024  # 1 MiB
 SIV_NONCE_SIZE = 16  # 128-bit synthetic IV for AES-SIV
-# Cap a single backup object at 50 GiB (matches Mothership's presigned-post
-# content-length-range condition).
+# Cap a single backup object at 50 GiB (Mothership enforces no size limit
+# on presigned PUT; this cap guards local disk + RAM during archive build).
 MAX_OBJECT_BYTES = 50 * 1024 * 1024 * 1024
 
 # Paths inside the archive are relative to the source directory.
@@ -414,12 +414,16 @@ def _count_files(archive_path: Path) -> int:
 
 
 def _upload_presigned(upload: dict, file_path: Path) -> None:
-    """POST the file to a presigned S3 endpoint (Seeweb COS / DO Spaces)."""
+    """PUT the file to a presigned S3 URL (Seeweb COS / DO Spaces).
+
+    Seeweb COS rejects every S3 POST request with 501 NotImplemented
+    (verified against the live endpoint), so Mothership issues presigned
+    PUT URLs instead — one per tier key.
+    """
     with open(file_path, "rb") as f:
-        resp = requests.post(
+        resp = requests.put(
             upload["url"],
-            data={**upload.get("fields", {}), "key": upload["object_key"]},
-            files={"file": (Path(upload["object_key"]).name, f)},
+            data=f,
             timeout=1800,
         )
     if resp.status_code not in (200, 201, 204):
@@ -427,7 +431,7 @@ def _upload_presigned(upload: dict, file_path: Path) -> None:
 
 
 def _upload_api(sentinel_client: "SentinelClient", upload: dict, job_id: str, file_path: Path) -> None:
-    """Upload through the Mothership API (fallback when no presigned POST)."""
+    """Upload through the Mothership API (fallback when no presigned URL)."""
     url = _urljoin(sentinel_client.server_url, upload["upload_url"])
     headers = {"Authorization": f"Bearer {sentinel_client.device_token}"}
     with open(file_path, "rb") as f:
@@ -477,10 +481,12 @@ def execute_backup(
         if not tier_results:
             raise BackupError("no tiers produced any files")
 
-        # Mothership issues a presigned form that authorizes ALL tier keys.
-        # Match each local tier to its authorized key from `tier_keys`.
+        # Mothership returns one presigned PUT URL per tier key.
         base_key = upload["object_key"]
-        tier_keys = upload.get("tier_keys", [])
+        tier_uploads = {
+            t["object_key"]: t["url"]
+            for t in upload.get("tier_uploads", [])
+        }
         tier_payloads = []
         for tr in tier_results:
             tier_name = tr["tier"]
@@ -489,22 +495,25 @@ def execute_backup(
             checksum = _sha256(ct_path)
             ct_size = ct_path.stat().st_size
 
-            # Find the authorized key for this tier
-            tier_key = f"{base_key}.{tier_name}"
-            for tk in tier_keys:
-                if tk.endswith(f".{tier_name}"):
-                    tier_key = tk
-                    break
-
             tier_upload = dict(upload)
-            tier_upload["object_key"] = tier_key
+            if tier_name in tier_uploads:
+                # Presigned PUT: the URL already encodes the object key,
+                # so it must point at exactly this tier's key.
+                expected_key = f"{base_key}.{tier_name}"
+                tier_upload["object_key"] = expected_key
+                tier_upload["url"] = tier_uploads[expected_key]
+            else:
+                # No presigned URL for this tier — fall back to the API
+                # upload path (Mothership streams to storage itself).
+                tier_upload["strategy"] = "mothership_api"
+                tier_upload["object_key"] = f"{base_key}.{tier_name}"
 
-            if upload.get("strategy") == "presigned_post":
+            if tier_upload.get("strategy") == "presigned_put":
                 _upload_presigned(tier_upload, ct_path)
-            elif upload.get("strategy") == "mothership_api":
+            elif tier_upload.get("strategy") == "mothership_api":
                 _upload_api(sentinel_client, tier_upload, job["id"], ct_path)
             else:
-                raise BackupError(f"unknown upload strategy: {upload.get('strategy')!r}")
+                raise BackupError(f"unknown upload strategy: {tier_upload.get('strategy')!r}")
 
             tier_payloads.append({
                 "tier": tier_name,
@@ -540,7 +549,7 @@ def execute_backup(
         checksum = _sha256(ciphertext_path)
         files_backed_up = _count_files(archive_path)
 
-        if upload.get("strategy") == "presigned_post":
+        if upload.get("strategy") == "presigned_put":
             _upload_presigned(upload, ciphertext_path)
         elif upload.get("strategy") == "mothership_api":
             _upload_api(sentinel_client, upload, job["id"], ciphertext_path)

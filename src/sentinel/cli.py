@@ -355,8 +355,8 @@ def _backup_tick(client: SentinelClient, config) -> None:
     """
     from .backup import BackupError, execute_backup
 
-    # In tiered mode, tell mothership which tiers exist so it can issue a
-    # presigned form authorizing all tier keys in one shot.
+    # In tiered mode, tell mothership which tiers exist so it can return one
+    # presigned PUT URL per tier key.
     tier_names = list(config.backup.tiers.keys()) if config.backup.tiers else None
 
     try:

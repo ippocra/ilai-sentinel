@@ -351,44 +351,50 @@ def encrypt_stream(
     data_key_b64: str,
     nonce_hex: str | None = None,
 ) -> str:
-    """AES-256-SIV-encrypt a file.
+    """AES-256-SIV-encrypt a file in segments.
 
-    SIV (RFC 5297) is a deterministic AEAD with no plaintext size limit —
-    unlike AES-GCM, which caps at 2 GiB.  The file is read in 1 MiB chunks
-    to bound I/O; the full ciphertext is accumulated in memory (acceptable
-    for backup archives, capped by MAX_OBJECT_BYTES).
+    Each 256 MiB segment is encrypted independently with a derived per-segment
+    nonce, so files of any size are supported (no 2 GiB AEAD limit).
 
-    Output format: nonce(16) || ciphertext || tag(16).
-    Returns the hex nonce actually used (generated when ``nonce_hex`` is None).
+    Output format (binary):
+        nonce_master(16) || segment_count(4, big-endian) ||
+        [ seg_len(4, big-endian) || seg_ct_with_tag(N) ] × segment_count
+
+    Per-segment nonce: ``SHA256(master_nonce || seg_index)`` truncated to 16 bytes.
+    Returns the hex master nonce.
     """
     dek = base64.b64decode(data_key_b64)
     if len(dek) != 32:
         raise BackupError(f"invalid data key: expected 32 bytes, got {len(dek)}")
     if nonce_hex is None:
-        nonce = secrets.token_bytes(SIV_NONCE_SIZE)
+        master_nonce = secrets.token_bytes(SIV_NONCE_SIZE)
     else:
-        nonce = bytes.fromhex(nonce_hex)
-        if len(nonce) != SIV_NONCE_SIZE:
+        master_nonce = bytes.fromhex(nonce_hex)
+        if len(master_nonce) != SIV_NONCE_SIZE:
             raise BackupError(f"invalid nonce: expected {SIV_NONCE_SIZE} bytes")
 
     aead = AESSIV(dek)
-    buf = io.BytesIO()
+    SEG_SIZE = 256 * 1024 * 1024  # 256 MiB per segment
+
+    # Read all segments, encrypt each
+    segments: list[bytes] = []
     with open(plaintext_path, "rb") as f:
         while True:
-            chunk = f.read(CHUNK_SIZE)
+            chunk = f.read(SEG_SIZE)
             if not chunk:
                 break
-            buf.write(chunk)
-    plaintext = buf.getvalue()
+            seg_index = len(segments)
+            seg_nonce = hashlib.sha256(master_nonce + seg_index.to_bytes(4, "big")).digest()[:SIV_NONCE_SIZE]
+            segments.append(aead.encrypt(chunk, [seg_nonce]))
 
-    # AES-SIV: data is the plaintext, nonce is bound as associated data.
-    # Output is ciphertext || tag(16).
-    ct_with_tag = aead.encrypt(plaintext, [nonce])
     with open(ciphertext_path, "wb") as f:
-        f.write(nonce)
-        f.write(ct_with_tag)
+        f.write(master_nonce)
+        f.write(len(segments).to_bytes(4, "big"))
+        for seg in segments:
+            f.write(len(seg).to_bytes(4, "big"))
+            f.write(seg)
 
-    return nonce.hex()
+    return master_nonce.hex()
 
 
 def _sha256(path: Path) -> str:
@@ -559,19 +565,34 @@ def restore_object(
 ) -> None:
     """Decrypt a downloaded backup object (restore runbook helper).
 
-    Format: nonce(16) || ciphertext || tag(16) — matches ``encrypt_stream``
-    (AES-256-SIV).  Used by operators with the DEK returned by
+    Format: nonce_master(16) || seg_count(4) || [seg_len(4) || seg_ct(N)] × N
+    (AES-256-SIV, segmented).  Used by operators with the DEK returned by
     ``POST /api/backup/restore-key/``.
     """
     dek = base64.b64decode(data_key_b64)
     aead = AESSIV(dek)
     blob = ciphertext_path.read_bytes()
-    nonce = blob[:SIV_NONCE_SIZE]
-    if nonce.hex() != nonce_hex:
+
+    master_nonce = blob[:SIV_NONCE_SIZE]
+    if master_nonce.hex() != nonce_hex:
         raise BackupError("nonce mismatch between file and backup log")
-    ct_with_tag = blob[SIV_NONCE_SIZE:]  # ciphertext || tag(16)
-    plaintext = aead.decrypt(ct_with_tag, [nonce])
+
+    offset = SIV_NONCE_SIZE
+    seg_count = int.from_bytes(blob[offset:offset + 4], "big")
+    offset += 4
+
+    plaintext_parts: list[bytes] = []
+    for i in range(seg_count):
+        seg_len = int.from_bytes(blob[offset:offset + 4], "big")
+        offset += 4
+        seg_ct = blob[offset:offset + seg_len]
+        offset += seg_len
+        seg_nonce = hashlib.sha256(master_nonce + i.to_bytes(4, "big")).digest()[:SIV_NONCE_SIZE]
+        plaintext_parts.append(aead.decrypt(seg_ct, [seg_nonce]))
+
+    plaintext = b"".join(plaintext_parts)
     plaintext_path.write_bytes(plaintext)
     logger.info(
-        "Restored %s -> %s (%d bytes)", ciphertext_path, plaintext_path, len(plaintext)
+        "Restored %s -> %s (%d bytes, %d segments)",
+        ciphertext_path, plaintext_path, len(plaintext), seg_count,
     )

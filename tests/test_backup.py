@@ -46,17 +46,26 @@ class TestEncryptStream:
         assert len(nonce_hex) == 32  # 16 bytes hex (SIV)
         blob = ct.read_bytes()
         assert blob[:16].hex() == nonce_hex
+        # seg_count at offset 16
+        seg_count = int.from_bytes(blob[16:20], "big")
+        assert seg_count == 1  # small file = 1 segment
 
         restored = tmp_path / "out"
         restore_object(ct, restored, dek_b64, nonce_hex)
         assert restored.read_bytes() == src.read_bytes()
 
-    def test_roundtrip_multi_chunk(self, tmp_path, dek_b64):
-        big = secrets.token_bytes(3 * 1024 * 1024 + 12345)
+    def test_roundtrip_multi_segment(self, tmp_path, dek_b64):
+        """File > 256 MiB produces multiple segments."""
+        big = secrets.token_bytes(300 * 1024 * 1024)  # 300 MiB → 2 segments
         src = tmp_path / "big"
         src.write_bytes(big)
         ct = tmp_path / "big.enc"
         nonce_hex = encrypt_stream(src, ct, dek_b64)
+
+        blob = ct.read_bytes()
+        seg_count = int.from_bytes(blob[16:20], "big")
+        assert seg_count == 2
+
         restored = tmp_path / "out"
         restore_object(ct, restored, dek_b64, nonce_hex)
         assert restored.read_bytes() == big
@@ -91,16 +100,21 @@ class TestEncryptStream:
         with pytest.raises(BackupError, match="invalid data key"):
             encrypt_stream(src, tmp_path / "x", base64.b64encode(b"short").decode())
 
-    def test_large_file_over_2gb_limit(self, tmp_path, dek_b64):
-        """AES-GCM caps at 2 GiB; SIV must not.  Use a 2.1 GiB file."""
+    def test_large_file_over_2gb(self, tmp_path, dek_b64):
+        """AES-GCM caps at 2 GiB; segmented SIV must not."""
         src = tmp_path / "big"
-        # Write a 2.1 GiB file in 64 MiB chunks (no memory blowup)
+        # Write 2.1 GiB in 64 MiB chunks
         chunk = b"\x00" * (64 * 1024 * 1024)
         with open(src, "wb") as f:
-            for _ in range(33):  # 33 * 64 MiB ≈ 2.1 GiB
+            for _ in range(33):  # 33 × 64 MiB ≈ 2.1 GiB
                 f.write(chunk)
         ct = tmp_path / "big.enc"
         nonce_hex = encrypt_stream(src, ct, dek_b64)
+
+        blob = ct.read_bytes()
+        seg_count = int.from_bytes(blob[16:20], "big")
+        assert seg_count == 9  # 2.1 GiB / 256 MiB ≈ 9 segments
+
         restored = tmp_path / "out"
         restore_object(ct, restored, dek_b64, nonce_hex)
         assert restored.stat().st_size == src.stat().st_size

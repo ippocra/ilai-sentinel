@@ -773,7 +773,7 @@ class TestDaemonJobPollCadence:
             def submit_metrics(self, snapshots):
                 return {"created": 1}
 
-            def claim_backup_job(self):
+            def claim_backup_job(self, tier_names=None):
                 calls.append(_time.monotonic())
                 return {"job": None}
 

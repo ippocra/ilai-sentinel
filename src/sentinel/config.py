@@ -47,6 +47,11 @@ class QueueConfig:
 @dataclass
 class BackupConfig:
     workdir: str = os.path.join(Path.home(), ".local/share/ilai-sentinel/backups")
+    hermes_bin: str = ""
+    # Tiered backup config: {tier_name: {"paths": [...], "exclude": [...]}}
+    # When set, execute_backup runs in tiered mode (one tar + encrypt +
+    # upload per tier) instead of the legacy single-archive path.
+    tiers: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -163,6 +168,10 @@ def load_config(config_path: str | None = None) -> Config:
     if "backup" in toml_data and isinstance(toml_data["backup"], dict):
         if "workdir" in toml_data["backup"]:
             config.backup.workdir = toml_data["backup"]["workdir"]
+        if "hermes_bin" in toml_data["backup"]:
+            config.backup.hermes_bin = toml_data["backup"]["hermes_bin"]
+        if "tiers" in toml_data["backup"] and isinstance(toml_data["backup"]["tiers"], dict):
+            config.backup.tiers = toml_data["backup"]["tiers"]
 
     # Environment variables override everything
     config.server_url = os.environ.get("SENTINEL_SERVER_URL", config.server_url)

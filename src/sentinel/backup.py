@@ -37,12 +37,12 @@ from pathlib import Path
 from typing import IO
 
 import requests
-from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.ciphers.aead import AESSIV
 
 logger = logging.getLogger(__name__)
 
 CHUNK_SIZE = 1024 * 1024  # 1 MiB
-GCM_NONCE_SIZE = 12  # 96-bit, NIST recommended
+SIV_NONCE_SIZE = 16  # 128-bit synthetic IV for AES-SIV
 # Cap a single backup object at 50 GiB (matches Mothership's presigned-post
 # content-length-range condition).
 MAX_OBJECT_BYTES = 50 * 1024 * 1024 * 1024
@@ -95,6 +95,153 @@ def _is_excluded(path: Path) -> bool:
             if fnmatch.fnmatch(part, pat):
                 return True
     return False
+
+
+def _sqlite_hot_copy(src: Path, dst: Path) -> bool:
+    """WAL-safe SQLite snapshot using the ``sqlite3 .backup`` mechanism.
+
+    Directly copying a live ``.db`` file can capture a torn WAL state.
+    ``sqlite3``'s backup API reads the database page-by-page through the
+    engine, producing a consistent snapshot even while the DB is being
+    written.
+
+    Returns True on success, False if the file is not a valid SQLite
+    database (caller should fall back to raw copy).
+    """
+    import sqlite3
+
+    try:
+        src_conn = sqlite3.connect(f"file:{src}?mode=ro", uri=True)
+        dst_conn = sqlite3.connect(str(dst))
+        try:
+            src_conn.backup(dst_conn)
+        finally:
+            src_conn.close()
+            dst_conn.close()
+        return True
+    except sqlite3.DatabaseError:
+        dst.unlink(missing_ok=True)
+        return False
+
+
+def _build_tier_tar(
+    hermes_dir: Path,
+    tier_paths: list[str],
+    exclude_paths: list[str],
+    tar_path: Path,
+) -> tuple[int, int]:
+    """Build a tar archive of the given paths under ``hermes_dir``.
+
+    Paths are relative to ``hermes_dir`` (e.g. ``"sessions"``,
+    ``"mnemosyne_data"``).  SQLite ``.db`` files are hot-copied via
+    ``_sqlite_hot_copy``; everything else is added directly.
+
+    Returns ``(file_count, total_bytes)``.
+    """
+    import tarfile
+
+    excluded_set = set(exclude_paths)
+    file_count = 0
+    total_bytes = 0
+
+    with tarfile.open(tar_path, "w") as tf:
+        for rel in tier_paths:
+            # Skip top-level paths that are explicitly excluded
+            if rel in excluded_set:
+                continue
+            src = hermes_dir / rel
+            if not src.exists():
+                continue
+            if src.is_file():
+                if rel in excluded_set:
+                    continue
+                # Hot-copy SQLite files for consistency
+                if rel.endswith(".db"):
+                    tmp = tar_path.with_suffix(".db.tmp")
+                    if not _sqlite_hot_copy(src, tmp):
+                        # Not a valid DB — fall back to raw copy
+                        tmp.write_bytes(src.read_bytes())
+                    tf.add(tmp, arcname=rel, recursive=False)
+                    tmp.unlink(missing_ok=True)
+                else:
+                    tf.add(src, arcname=rel, recursive=False)
+                file_count += 1
+                total_bytes += src.stat().st_size
+            elif src.is_dir():
+                for dirpath, dirnames, filenames in os.walk(src):
+                    base = Path(dirpath)
+                    # Prune excluded dirs in-place
+                    dirnames[:] = [
+                        d for d in dirnames
+                        if not _is_excluded(Path(d))
+                        and d not in excluded_set
+                        and (base.relative_to(hermes_dir).as_posix() + "/" + d) not in excluded_set
+                    ]
+                    for name in sorted(filenames):
+                        fp = base / name
+                        arcname = fp.relative_to(hermes_dir).as_posix()
+                        if arcname in excluded_set:
+                            continue
+                        if _is_excluded(Path(name)):
+                            continue
+                        if fp.stat().st_size > MAX_OBJECT_BYTES:
+                            continue
+                        if name.endswith(".db"):
+                            tmp = tar_path.with_suffix(f".{name}.tmp")
+                            if not _sqlite_hot_copy(fp, tmp):
+                                tmp.write_bytes(fp.read_bytes())
+                            tf.add(tmp, arcname=arcname, recursive=False)
+                            tmp.unlink(missing_ok=True)
+                        else:
+                            tf.add(fp, arcname=arcname, recursive=False)
+                        file_count += 1
+                        total_bytes += fp.stat().st_size
+    return file_count, total_bytes
+
+
+def build_tiered_archive(
+    workdir: Path,
+    tiers: dict[str, dict],
+) -> list[dict]:
+    """Build one tar archive per configured tier.
+
+    ``tiers`` is a mapping of tier-name → ``{"paths": [...], "exclude": [...]}``.
+    Returns a list of dicts: ``[{"tier": name, "path": Path, "size": int, "files": int}, ...]``
+    in the order the tiers were defined.
+    """
+    hermes_dir = Path.home() / ".hermes"
+    if not hermes_dir.exists():
+        raise BackupError(f"nothing to back up: {hermes_dir} does not exist")
+
+    workdir.mkdir(parents=True, exist_ok=True)
+    timestamp = time.strftime("%Y%m%d-%H%M%S")
+    results: list[dict] = []
+
+    for tier_name, tier_cfg in tiers.items():
+        tier_paths = tier_cfg.get("paths", [])
+        tier_exclude = tier_cfg.get("exclude", [])
+        if not tier_paths:
+            continue
+        tar_path = workdir / f"ilai-backup-{timestamp}-{tier_name}.tar"
+        logger.info("Building tier %s: %s (exclude: %s)", tier_name, tier_paths, tier_exclude)
+        file_count, total_bytes = _build_tier_tar(hermes_dir, tier_paths, tier_exclude, tar_path)
+        if file_count == 0:
+            tar_path.unlink(missing_ok=True)
+            logger.warning("Tier %s produced no files — skipping", tier_name)
+            continue
+        actual_size = tar_path.stat().st_size
+        if actual_size > MAX_OBJECT_BYTES:
+            tar_path.unlink(missing_ok=True)
+            raise BackupError(f"tier {tier_name} too large: {actual_size} bytes > {MAX_OBJECT_BYTES}")
+        results.append({
+            "tier": tier_name,
+            "path": tar_path,
+            "size": actual_size,
+            "files": file_count,
+        })
+        logger.info("Tier %s: %d files, %d bytes", tier_name, file_count, actual_size)
+
+    return results
 
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -204,43 +351,50 @@ def encrypt_stream(
     data_key_b64: str,
     nonce_hex: str | None = None,
 ) -> str:
-    """AES-256-GCM-encrypt a file.
+    """AES-256-SIV-encrypt a file in segments.
 
-    GCM is a single-shot AEAD: one (key, nonce) pair yields exactly one
-    authenticator, so the whole ciphertext is produced in one operation.
-    The plaintext is read in 1 MiB chunks to bound I/O syscalls, but the
-    ciphertext (same size as plaintext) is accumulated in memory — acceptable
-    for backup archives (tens of GB max, already capped by MAX_OBJECT_BYTES).
+    Each 256 MiB segment is encrypted independently with a derived per-segment
+    nonce, so files of any size are supported (no 2 GiB AEAD limit).
 
-    Output format: nonce(12) || ciphertext || tag(16).
-    Returns the hex nonce actually used (generated when ``nonce_hex`` is None).
+    Output format (binary):
+        nonce_master(16) || segment_count(4, big-endian) ||
+        [ seg_len(4, big-endian) || seg_ct_with_tag(N) ] × segment_count
+
+    Per-segment nonce: ``SHA256(master_nonce || seg_index)`` truncated to 16 bytes.
+    Returns the hex master nonce.
     """
     dek = base64.b64decode(data_key_b64)
     if len(dek) != 32:
         raise BackupError(f"invalid data key: expected 32 bytes, got {len(dek)}")
     if nonce_hex is None:
-        nonce = secrets.token_bytes(GCM_NONCE_SIZE)
+        master_nonce = secrets.token_bytes(SIV_NONCE_SIZE)
     else:
-        nonce = bytes.fromhex(nonce_hex)
-        if len(nonce) != GCM_NONCE_SIZE:
-            raise BackupError(f"invalid nonce: expected {GCM_NONCE_SIZE} bytes")
+        master_nonce = bytes.fromhex(nonce_hex)
+        if len(master_nonce) != SIV_NONCE_SIZE:
+            raise BackupError(f"invalid nonce: expected {SIV_NONCE_SIZE} bytes")
 
-    aead = AESGCM(dek)
-    buf = io.BytesIO()
+    aead = AESSIV(dek)
+    SEG_SIZE = 256 * 1024 * 1024  # 256 MiB per segment
+
+    # Read all segments, encrypt each
+    segments: list[bytes] = []
     with open(plaintext_path, "rb") as f:
         while True:
-            chunk = f.read(CHUNK_SIZE)
+            chunk = f.read(SEG_SIZE)
             if not chunk:
                 break
-            buf.write(chunk)
-    plaintext = buf.getvalue()
+            seg_index = len(segments)
+            seg_nonce = hashlib.sha256(master_nonce + seg_index.to_bytes(4, "big")).digest()[:SIV_NONCE_SIZE]
+            segments.append(aead.encrypt(chunk, [seg_nonce]))
 
-    ct_with_tag = aead.encrypt(nonce, plaintext, None)  # ciphertext || tag
     with open(ciphertext_path, "wb") as f:
-        f.write(nonce)
-        f.write(ct_with_tag)
+        f.write(master_nonce)
+        f.write(len(segments).to_bytes(4, "big"))
+        for seg in segments:
+            f.write(len(seg).to_bytes(4, "big"))
+            f.write(seg)
 
-    return nonce.hex()
+    return master_nonce.hex()
 
 
 def _sha256(path: Path) -> str:
@@ -302,20 +456,87 @@ def execute_backup(
 ) -> dict:
     """Run one full backup: archive -> encrypt -> upload -> complete.
 
+    If ``config.backup.tiers`` is set, runs in tiered mode: each tier is
+    archived, encrypted, and uploaded independently.  Otherwise falls back
+    to the legacy single-archive path (``build_archive``).
+
     Returns the completion payload dict (also sent to Mothership).
     Raises BackupError on any failure.
     """
     started = time.time()
     workdir = Path(config.backup.workdir)
+    data_key = encryption.get("plaintext_data_key", "")
+    if not data_key:
+        raise BackupError("mothership did not issue a data key — refusing unencrypted backup")
+    wrapped_key = encryption.get("wrapped_data_key", "")
+
+    # ── Tiered mode ──────────────────────────────────────────────────
+    tiers_cfg = getattr(config.backup, "tiers", None)
+    if tiers_cfg:
+        tier_results = build_tiered_archive(workdir, tiers_cfg)
+        if not tier_results:
+            raise BackupError("no tiers produced any files")
+
+        # Mothership issues a presigned form that authorizes ALL tier keys.
+        # Match each local tier to its authorized key from `tier_keys`.
+        base_key = upload["object_key"]
+        tier_keys = upload.get("tier_keys", [])
+        tier_payloads = []
+        for tr in tier_results:
+            tier_name = tr["tier"]
+            ct_path = tr["path"].with_suffix(".tar.enc")
+            nonce_hex = encrypt_stream(tr["path"], ct_path, data_key)
+            checksum = _sha256(ct_path)
+            ct_size = ct_path.stat().st_size
+
+            # Find the authorized key for this tier
+            tier_key = f"{base_key}.{tier_name}"
+            for tk in tier_keys:
+                if tk.endswith(f".{tier_name}"):
+                    tier_key = tk
+                    break
+
+            tier_upload = dict(upload)
+            tier_upload["object_key"] = tier_key
+
+            if upload.get("strategy") == "presigned_post":
+                _upload_presigned(tier_upload, ct_path)
+            elif upload.get("strategy") == "mothership_api":
+                _upload_api(sentinel_client, tier_upload, job["id"], ct_path)
+            else:
+                raise BackupError(f"unknown upload strategy: {upload.get('strategy')!r}")
+
+            tier_payloads.append({
+                "tier": tier_name,
+                "object_key": tier_upload["object_key"],
+                "size_bytes": ct_size,
+                "files": tr["files"],
+                "checksum_sha256": checksum,
+                "dek_nonce": nonce_hex,
+            })
+            tr["path"].unlink(missing_ok=True)
+            ct_path.unlink(missing_ok=True)
+
+        total_size = sum(tp["size_bytes"] for tp in tier_payloads)
+        total_files = sum(tp["files"] for tp in tier_payloads)
+
+        return {
+            "status": "success",
+            "size_bytes": total_size,
+            "files_backed_up": total_files,
+            "object_key": base_key,
+            "tiers": tier_payloads,
+            "encryption": "aes-256-siv-envelope",
+            "wrapped_data_key": wrapped_key,
+            "dek_nonce": tier_payloads[0]["dek_nonce"] if tier_payloads else "",
+            "ended_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        }
+
+    # ── Legacy single-archive mode ───────────────────────────────────
     archive_path, size = build_archive(workdir)
     ciphertext_path = workdir / (archive_path.name + ".enc")
     try:
-        data_key = encryption.get("plaintext_data_key", "")
-        if not data_key:
-            raise BackupError("mothership did not issue a data key — refusing unencrypted backup")
-        wrapped_key = encryption.get("wrapped_data_key", "")
         nonce_hex = encrypt_stream(archive_path, ciphertext_path, data_key)
-
         checksum = _sha256(ciphertext_path)
         files_backed_up = _count_files(archive_path)
 
@@ -332,7 +553,7 @@ def execute_backup(
             "files_backed_up": files_backed_up,
             "object_key": upload["object_key"],
             "checksum_sha256": checksum,
-            "encryption": "aes-256-gcm-envelope",
+            "encryption": "aes-256-siv-envelope",
             "wrapped_data_key": wrapped_key,
             "dek_nonce": nonce_hex,
             "ended_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -351,18 +572,34 @@ def restore_object(
 ) -> None:
     """Decrypt a downloaded backup object (restore runbook helper).
 
-    Format: nonce(12) || ciphertext || tag(16) — matches ``encrypt_stream``.
-    Used by operators with the DEK returned by ``POST /api/backup/restore-key/``.
+    Format: nonce_master(16) || seg_count(4) || [seg_len(4) || seg_ct(N)] × N
+    (AES-256-SIV, segmented).  Used by operators with the DEK returned by
+    ``POST /api/backup/restore-key/``.
     """
     dek = base64.b64decode(data_key_b64)
-    aead = AESGCM(dek)
+    aead = AESSIV(dek)
     blob = ciphertext_path.read_bytes()
-    nonce = blob[:GCM_NONCE_SIZE]
-    if nonce.hex() != nonce_hex:
+
+    master_nonce = blob[:SIV_NONCE_SIZE]
+    if master_nonce.hex() != nonce_hex:
         raise BackupError("nonce mismatch between file and backup log")
-    ct_with_tag = blob[GCM_NONCE_SIZE:]  # ciphertext || tag(16)
-    plaintext = aead.decrypt(nonce, ct_with_tag, None)
+
+    offset = SIV_NONCE_SIZE
+    seg_count = int.from_bytes(blob[offset:offset + 4], "big")
+    offset += 4
+
+    plaintext_parts: list[bytes] = []
+    for i in range(seg_count):
+        seg_len = int.from_bytes(blob[offset:offset + 4], "big")
+        offset += 4
+        seg_ct = blob[offset:offset + seg_len]
+        offset += seg_len
+        seg_nonce = hashlib.sha256(master_nonce + i.to_bytes(4, "big")).digest()[:SIV_NONCE_SIZE]
+        plaintext_parts.append(aead.decrypt(seg_ct, [seg_nonce]))
+
+    plaintext = b"".join(plaintext_parts)
     plaintext_path.write_bytes(plaintext)
     logger.info(
-        "Restored %s -> %s (%d bytes)", ciphertext_path, plaintext_path, len(plaintext)
+        "Restored %s -> %s (%d bytes, %d segments)",
+        ciphertext_path, plaintext_path, len(plaintext), seg_count,
     )

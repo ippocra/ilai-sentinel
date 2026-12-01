@@ -141,8 +141,8 @@ class SentinelClient:
     def claim_backup_job(self, tier_names: list[str] | None = None) -> dict | None:
         """Claim the next backup job.
 
-        When ``tier_names`` is provided (tiered mode), mothership issues a
-        presigned form that authorizes all tier keys in one shot.
+        When ``tier_names`` is provided (tiered mode), mothership returns one
+        presigned PUT URL per tier key in ``upload.tier_uploads``.
         """
         data = {}
         if tier_names:

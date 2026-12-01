@@ -477,10 +477,10 @@ def execute_backup(
         if not tier_results:
             raise BackupError("no tiers produced any files")
 
-        # Mothership issues ONE upload slot per job.  For tiered mode we
-        # upload each tier to the same object key with a tier suffix so
-        # they land side-by-side in the bucket.
+        # Mothership issues a presigned form that authorizes ALL tier keys.
+        # Match each local tier to its authorized key from `tier_keys`.
         base_key = upload["object_key"]
+        tier_keys = upload.get("tier_keys", [])
         tier_payloads = []
         for tr in tier_results:
             tier_name = tr["tier"]
@@ -489,8 +489,15 @@ def execute_backup(
             checksum = _sha256(ct_path)
             ct_size = ct_path.stat().st_size
 
+            # Find the authorized key for this tier
+            tier_key = f"{base_key}.{tier_name}"
+            for tk in tier_keys:
+                if tk.endswith(f".{tier_name}"):
+                    tier_key = tk
+                    break
+
             tier_upload = dict(upload)
-            tier_upload["object_key"] = f"{base_key}.{tier_name}"
+            tier_upload["object_key"] = tier_key
 
             if upload.get("strategy") == "presigned_post":
                 _upload_presigned(tier_upload, ct_path)

@@ -138,8 +138,16 @@ class SentinelClient:
     def submit_session_event(self, event: dict) -> dict | None:
         return self._post("/api/session-event/", {"event": event})
 
-    def claim_backup_job(self) -> dict | None:
-        return self._post("/api/jobs/next/", {})
+    def claim_backup_job(self, tier_names: list[str] | None = None) -> dict | None:
+        """Claim the next backup job.
+
+        When ``tier_names`` is provided (tiered mode), mothership issues a
+        presigned form that authorizes all tier keys in one shot.
+        """
+        data = {}
+        if tier_names:
+            data["tiers"] = tier_names
+        return self._post("/api/jobs/next/", data)
 
     def complete_backup_job(self, job_id: str, status: str = "success", **kwargs) -> dict | None:
         data = {"status": status, **kwargs}

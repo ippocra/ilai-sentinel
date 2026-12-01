@@ -355,8 +355,12 @@ def _backup_tick(client: SentinelClient, config) -> None:
     """
     from .backup import BackupError, execute_backup
 
+    # In tiered mode, tell mothership which tiers exist so it can issue a
+    # presigned form authorizing all tier keys in one shot.
+    tier_names = list(config.backup.tiers.keys()) if config.backup.tiers else None
+
     try:
-        job_result = client.claim_backup_job()
+        job_result = client.claim_backup_job(tier_names)
     except Exception as exc:
         logger.warning("Job poll error: %s", exc)
         return
@@ -409,8 +413,10 @@ def cmd_backup_now(args: argparse.Namespace) -> None:
     client = SentinelClient(config.server_url, token)
     from .backup import BackupError, execute_backup
 
+    tier_names = list(config.backup.tiers.keys()) if config.backup.tiers else None
+
     try:
-        job_result = client.claim_backup_job()
+        job_result = client.claim_backup_job(tier_names)
     except Exception as exc:
         print(f"ERROR: could not reach mothership: {exc}", file=sys.stderr)
         sys.exit(1)

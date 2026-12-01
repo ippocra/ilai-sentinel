@@ -24,8 +24,10 @@ from sentinel.backup import (
     _sqlite_hot_copy,
     build_tiered_archive,
     encrypt_stream,
+    execute_backup,
     restore_object,
 )
+from sentinel.config import Config
 
 
 @pytest.fixture
@@ -251,6 +253,101 @@ class TestBuildTieredArchive:
             {"empty": {"paths": ["nonexistent"], "exclude": []}},
         )
         assert results == []
+
+
+# ── execute_backup tiered upload dispatch ───────────────────────────
+#
+# Regression: PR #27 shipped a per-tier mothership_api fallback that set
+# strategy but never set upload_url, so _upload_api crashed with
+# KeyError('upload_url') before any network call. Tiers have no valid API
+# fallback (the endpoint stores at the base key and would clobber other
+# tiers), so a missing presigned URL must fail closed.
+
+
+class _FakeClient:
+    def __init__(self):
+        self.server_url = "https://mothership.test"
+        self.device_token = "tok"
+
+
+def _tiered_config(tmp_path) -> Config:
+    cfg = Config()
+    cfg.backup.workdir = str(tmp_path / "work")
+    cfg.backup.tiers = {
+        "core": {"paths": ["skills"], "exclude": []},
+        "sessions": {"paths": ["sessions"], "exclude": []},
+    }
+    return cfg
+
+
+def _tiered_home(tmp_path) -> None:
+    (tmp_path / "home" / ".hermes" / "sessions" / "s1").mkdir(parents=True)
+    (tmp_path / "home" / ".hermes" / "sessions" / "s1" / "t.jsonl").write_text("x")
+    (tmp_path / "home" / ".hermes" / "skills" / "s").mkdir(parents=True)
+    (tmp_path / "home" / ".hermes" / "skills" / "s" / "SKILL.md").write_text("# S")
+
+
+class TestExecuteBackupTiered:
+    def test_puts_each_tier_to_its_presigned_url(self, tmp_path, monkeypatch, dek_b64):
+        _tiered_home(tmp_path)
+        monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path / "home"))
+        cfg = _tiered_config(tmp_path)
+
+        base = "ilai-backups/1/2026/12/01/job.tar.gz.enc"
+        urls = {
+            f"{base}.{t}": f"https://cos.test/put/{t}" for t in ("core", "sessions")
+        }
+        upload = {
+            "strategy": "presigned_put",
+            "object_key": base,
+            "tier_uploads": [
+                {"object_key": k, "url": v} for k, v in urls.items()
+            ],
+        }
+        encryption = {"plaintext_data_key": dek_b64, "wrapped_data_key": "wrapp"}
+
+        calls = []
+
+        def fake_presigned(u, path):
+            calls.append((u["object_key"], u["url"]))
+
+        monkeypatch.setattr("sentinel.backup._upload_presigned", fake_presigned)
+
+        payload = execute_backup(_FakeClient(), cfg, {"id": "job"}, upload, encryption)
+        assert payload["status"] == "success"
+        assert {c[0] for c in calls} == set(urls)
+        for key, url in calls:
+            assert url == urls[key]
+        tiers = {t["tier"] for t in payload["tiers"]}
+        assert tiers == {"core", "sessions"}
+
+    def test_missing_tier_url_fails_closed(self, tmp_path, monkeypatch, dek_b64):
+        """A tier without a presigned URL must raise, not hit the API path."""
+        _tiered_home(tmp_path)
+        monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path / "home"))
+        cfg = _tiered_config(tmp_path)
+
+        base = "ilai-backups/1/2026/12/01/job.tar.gz.enc"
+        # Only 'core' gets a URL; 'sessions' is missing.
+        upload = {
+            "strategy": "presigned_put",
+            "object_key": base,
+            "tier_uploads": [
+                {"object_key": f"{base}.core", "url": "https://cos.test/put/core"},
+            ],
+        }
+        encryption = {"plaintext_data_key": dek_b64, "wrapped_data_key": "wrapp"}
+
+        def must_not_run(*a, **k):
+            raise AssertionError("API fallback must not be used for tiers")
+
+        monkeypatch.setattr("sentinel.backup._upload_api", must_not_run)
+        # Stub the presigned PUT too so 'core' (which has a URL) never makes
+        # a real network call before 'sessions' trips the missing-URL check.
+        monkeypatch.setattr("sentinel.backup._upload_presigned", lambda u, p: None)
+
+        with pytest.raises(BackupError, match="no presigned URL for tier"):
+            execute_backup(_FakeClient(), cfg, {"id": "job"}, upload, encryption)
 
 
 # ── Helpers ─────────────────────────────────────────────────────────

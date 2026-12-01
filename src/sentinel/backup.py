@@ -496,22 +496,22 @@ def execute_backup(
             ct_size = ct_path.stat().st_size
 
             tier_upload = dict(upload)
-            if tier_name in tier_uploads:
-                # Presigned PUT: the URL already encodes the object key,
-                # so it must point at exactly this tier's key.
-                expected_key = f"{base_key}.{tier_name}"
-                tier_upload["object_key"] = expected_key
-                tier_upload["url"] = tier_uploads[expected_key]
-            else:
-                # No presigned URL for this tier — fall back to the API
-                # upload path (Mothership streams to storage itself).
-                tier_upload["strategy"] = "mothership_api"
-                tier_upload["object_key"] = f"{base_key}.{tier_name}"
+            expected_key = f"{base_key}.{tier_name}"
+            tier_url = tier_uploads.get(expected_key)
+            if tier_url is None:
+                # Mothership promised a presigned PUT for every tier but
+                # didn't include this one. The mothership_api fallback is
+                # unusable for tiers (it stores at the base object key, so
+                # it would clobber other tiers), so fail closed.
+                raise BackupError(
+                    f"mothership returned no presigned URL for tier {tier_name!r} "
+                    f"(expected object key {expected_key})"
+                )
+            tier_upload["object_key"] = expected_key
+            tier_upload["url"] = tier_url
 
             if tier_upload.get("strategy") == "presigned_put":
                 _upload_presigned(tier_upload, ct_path)
-            elif tier_upload.get("strategy") == "mothership_api":
-                _upload_api(sentinel_client, tier_upload, job["id"], ct_path)
             else:
                 raise BackupError(f"unknown upload strategy: {tier_upload.get('strategy')!r}")
 

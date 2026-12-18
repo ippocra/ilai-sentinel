@@ -164,7 +164,7 @@ class TestSubcommandParsing:
         parser = build_parser()
         args = parser.parse_args(["updates"])
         assert args.command == "updates"
-        assert args.upgrade_command == "uv tool upgrade ilai-sentinel"
+        assert args.upgrade_command is None  # auto-detected from install layout
         assert args.skip_package_upgrade is False
         assert args.no_restart is False
 
@@ -527,6 +527,8 @@ class TestConfigPathConsistency:
 
         monkeypatch.setattr(cli.Path, "home", lambda: tmp_path)
         monkeypatch.setattr(cli.subprocess, "run", fake_run)
+        # Not running under the service -> it does the explicit restart itself.
+        monkeypatch.setattr(cli, "_is_managed_by_systemd", lambda: False)
 
         cli.cmd_updates(
             argparse.Namespace(
@@ -554,6 +556,47 @@ class TestConfigPathConsistency:
         assert "Updating package: uv tool upgrade ilai-sentinel" in output
         assert "Refreshing user service:" in output
         assert "Restarted ilai-sentinel user service" in output
+
+    def test_updates_under_service_does_not_self_kill(self, tmp_path, monkeypatch, capsys):
+        """When `updates` runs inside the ilai-sentinel service (the normal box
+        case), it must NOT call `systemctl restart` — that would SIGTERM its
+        own ancestor. It upgrades + refreshes the unit and returns."""
+        from sentinel import cli
+
+        commands = []
+
+        def fake_run(command, check):
+            commands.append(command)
+
+        monkeypatch.setattr(cli.Path, "home", lambda: tmp_path)
+        monkeypatch.setattr(cli.subprocess, "run", fake_run)
+        monkeypatch.setattr(cli, "_is_managed_by_systemd", lambda: True)
+
+        cli.cmd_updates(
+            argparse.Namespace(
+                config=None,
+                upgrade_command="uv pip install -U --python /v/bin/python /home/ilai/src/ilai-sentinel",
+                skip_package_upgrade=False,
+                no_restart=False,
+            )
+        )
+
+        # upgrade + unit refresh, but NO systemctl restart.
+        assert commands == [
+            ["uv", "pip", "install", "-U", "--python", "/v/bin/python", "/home/ilai/src/ilai-sentinel"],
+            [
+                "sentinel",
+                "--config",
+                str(DEFAULT_CONFIG_PATH),
+                "service",
+                "--action",
+                "install",
+                "--no-enable",
+            ],
+        ]
+        out = capsys.readouterr().out
+        assert not any(c[0] == "systemctl" or c[0].endswith("systemctl") for c in commands)
+        assert "leaving the restart to systemd" in out
 
     def test_updates_can_skip_upgrade_and_restart(self, tmp_path, monkeypatch, capsys):
         from sentinel import cli
@@ -712,6 +755,271 @@ class TestConfigPathConsistency:
         assert "systemd enable state: disabled" in output
         assert "systemd active state: inactive (dead)" in output
         assert "systemctl --user enable --now ilai-sentinel" in output
+
+
+# ── Restore (claim + legacy) ──────────────────────────────────────
+
+
+class TestRestoreParser:
+    def test_claim_only_parses(self):
+        parser = build_parser()
+        args = parser.parse_args(
+            ["restore", "--claim", "abc.def.ghi", "--server", "https://m.example"]
+        )
+        assert args.command == "restore"
+        assert args.claim == "abc.def.ghi"
+        assert args.server == "https://m.example"
+        assert args.backup_id is None
+        assert args.object_key is None
+
+    def test_legacy_positionals_parse(self):
+        parser = build_parser()
+        args = parser.parse_args(["restore", "bk-123", "obj/key.tar.enc"])
+        assert args.claim is None
+        assert args.backup_id == "bk-123"
+        assert args.object_key == "obj/key.tar.enc"
+
+    def test_bad_server_scheme_rejected(self):
+        parser = build_parser()
+        with pytest.raises(SystemExit) as exc:
+            parser.parse_args(["restore", "--claim", "x", "--server", "m.example"])
+        assert exc.value.code == 2
+
+
+class TestRedeemRestoreClaim:
+    """The redeem helper posts the claim and returns / raises on the response."""
+
+    def test_success_returns_payload(self, monkeypatch):
+        from sentinel import cli
+
+        captured = {}
+
+        class FakeResp:
+            status_code = 200
+
+            def json(self):
+                return {
+                    "data_key": "ZGVr",
+                    "dek_nonce": "aa",
+                    "object_key": "obj/x.enc",
+                    "checksum_sha256": "cc",
+                }
+
+        class FakeRequests:
+            class RequestException(Exception):
+                pass
+
+            @staticmethod
+            def post(url, json=None, timeout=None):
+                captured["url"] = url
+                captured["body"] = json
+                return FakeResp()
+
+        monkeypatch.setattr(cli, "requests", FakeRequests)
+        out = cli._redeem_restore_claim("https://m.example", "CLAIM")
+        assert out["object_key"] == "obj/x.enc"
+        assert captured["body"] == {"claim": "CLAIM"}
+        assert captured["url"] == "https://m.example/api/backup/restore-claim/redeem/"
+
+    def test_non_200_raises_backup_error(self, monkeypatch):
+        from sentinel import cli
+        from sentinel.backup import BackupError
+
+        class FakeResp:
+            status_code = 400
+
+            def json(self):
+                return {"detail": "already redeemed"}
+
+        class FakeRequests:
+            class RequestException(Exception):
+                pass
+
+            @staticmethod
+            def post(url, json=None, timeout=None):
+                return FakeResp()
+
+        monkeypatch.setattr(cli, "requests", FakeRequests)
+        with pytest.raises(BackupError) as exc:
+            cli._redeem_restore_claim("https://m.example", "CLAIM")
+        assert "already redeemed" in str(exc.value)
+        assert "HTTP 400" in str(exc.value)
+
+    def test_network_error_raises_backup_error(self, monkeypatch):
+        from sentinel import cli
+        from sentinel.backup import BackupError
+
+        class FakeRequests:
+            class RequestException(Exception):
+                pass
+
+            @staticmethod
+            def post(url, json=None, timeout=None):
+                raise FakeRequests.RequestException("conn reset")
+
+        monkeypatch.setattr(cli, "requests", FakeRequests)
+        with pytest.raises(BackupError) as exc:
+            cli._redeem_restore_claim("https://m.example", "CLAIM")
+        assert "conn reset" in str(exc.value)
+
+
+class TestCmdRestoreClaimPath:
+    """cmd_restore claim path: redeem → download → verify → decrypt, no token."""
+
+    def _make_config(self, tmp_path):
+        from sentinel.config import Config
+
+        config = Config()
+        config.server_url = "https://m.example"
+        config.auth.token_file = str(tmp_path / "device.token")
+        config.backup.workdir = str(tmp_path / "backups")
+        return config
+
+    def test_requires_server(self, tmp_path, monkeypatch, capsys):
+        from sentinel import cli
+
+        config = self._make_config(tmp_path)
+        config.server_url = ""
+        monkeypatch.delenv("SENTINEL_SERVER_URL", raising=False)
+        monkeypatch.setattr(cli, "load_config", lambda config_path=None: config)
+        with pytest.raises(SystemExit) as exc:
+            cli.cmd_restore(
+                argparse.Namespace(
+                    config=None, log_level=None, claim="x", server=None,
+                    backup_id=None, object_key=None, out=None,
+                )
+            )
+        assert exc.value.code == 1
+        assert "no mothership URL" in capsys.readouterr().err
+
+    def test_requires_claim_or_positionals(self, tmp_path, monkeypatch, capsys):
+        from sentinel import cli
+
+        config = self._make_config(tmp_path)
+        monkeypatch.setattr(cli, "load_config", lambda config_path=None: config)
+        with pytest.raises(SystemExit) as exc:
+            cli.cmd_restore(
+                argparse.Namespace(
+                    config=None, log_level=None, claim=None, server=None,
+                    backup_id=None, object_key=None, out=None,
+                )
+            )
+        assert exc.value.code == 1
+        assert "--claim" in capsys.readouterr().err
+
+    def test_claim_path_end_to_end(self, tmp_path, monkeypatch, capsys):
+        """Full claim path with everything faked: redeem, S3 download,
+        checksum verify, decrypt. Proves no device token is required and the
+        checksum is verified before decryption."""
+        import base64
+
+        from sentinel import cli
+        from sentinel.backup import SIV_NONCE_SIZE, _sha256, encrypt_stream
+
+        config = self._make_config(tmp_path)
+        monkeypatch.setattr(cli, "load_config", lambda config_path=None: config)
+        monkeypatch.delenv("SENTINEL_SERVER_URL", raising=False)
+
+        # Build a real encrypted object so the checksum/decrypt path is genuine.
+        dek = base64.b64encode(b"0" * 32)
+        workdir = Path(config.backup.workdir)
+        workdir.mkdir(parents=True, exist_ok=True)
+        plain = workdir / "plain.tar.gz"
+        plain.write_bytes(b"hermes-state-bytes" * 100)
+        ct = workdir / "obj.enc"
+        nonce = encrypt_stream(plain, ct, dek.decode())
+        expected_checksum = _sha256(ct)
+
+        # Fake the redeem call (self-authenticating, no token).
+        monkeypatch.setattr(
+            cli,
+            "_redeem_restore_claim",
+            lambda url, claim: {
+                "data_key": dek.decode(),
+                "dek_nonce": nonce,
+                "object_key": "bucket/obj.enc",
+                "checksum_sha256": expected_checksum,
+            },
+        )
+
+        # Fake the S3 download: "download" copies the local ciphertext to the workdir.
+        downloaded = {}
+
+        def fake_download(cfg, object_key):
+            downloaded["key"] = object_key
+            workdir.mkdir(parents=True, exist_ok=True)
+            dest = workdir / (Path(object_key).name)
+            dest.write_bytes(ct.read_bytes())
+            return dest
+
+        monkeypatch.setattr(cli, "_download_backup_object", fake_download)
+
+        cli.cmd_restore(
+            argparse.Namespace(
+                config=None, log_level=None, claim="CLAIM-JWT", server=None,
+                backup_id=None, object_key=None, out=str(tmp_path / "restored.tar.gz"),
+            )
+        )
+
+        # Download used the object key from the redeem response.
+        assert downloaded["key"] == "bucket/obj.enc"
+        # Output decrypts to the original bytes.
+        out = (tmp_path / "restored.tar.gz").read_bytes()
+        assert out == b"hermes-state-bytes" * 100
+        # Ciphertext cleaned up.
+        assert not (workdir / "obj.enc").exists()
+        assert "✅ Restored to" in capsys.readouterr().out
+
+    def test_claim_path_checksum_mismatch_fails(self, tmp_path, monkeypatch, capsys):
+        import base64
+
+        from sentinel import cli
+        from sentinel.backup import _sha256, encrypt_stream
+
+        config = self._make_config(tmp_path)
+        monkeypatch.setattr(cli, "load_config", lambda config_path=None: config)
+        monkeypatch.delenv("SENTINEL_SERVER_URL", raising=False)
+
+        dek = base64.b64encode(b"1" * 32)
+        workdir = Path(config.backup.workdir)
+        workdir.mkdir(parents=True, exist_ok=True)
+        plain = workdir / "plain.tar.gz"
+        plain.write_bytes(b"data" * 50)
+        ct = workdir / "obj.enc"
+        nonce = encrypt_stream(plain, ct, dek.decode())
+
+        # Redeem reports a WRONG checksum.
+        monkeypatch.setattr(
+            cli,
+            "_redeem_restore_claim",
+            lambda url, claim: {
+                "data_key": dek.decode(),
+                "dek_nonce": nonce,
+                "object_key": "bucket/obj.enc",
+                "checksum_sha256": "deadbeef",  # wrong on purpose
+            },
+        )
+
+        def fake_download(cfg, object_key):
+            workdir.mkdir(parents=True, exist_ok=True)
+            dest = workdir / (Path(object_key).name)
+            dest.write_bytes(ct.read_bytes())
+            return dest
+
+        monkeypatch.setattr(cli, "_download_backup_object", fake_download)
+
+        with pytest.raises(SystemExit) as exc:
+            cli.cmd_restore(
+                argparse.Namespace(
+                    config=None, log_level=None, claim="CLAIM-JWT", server=None,
+                    backup_id=None, object_key=None, out=str(tmp_path / "restored.tar.gz"),
+                )
+            )
+        assert exc.value.code == 1
+        err = capsys.readouterr().err
+        assert "checksum mismatch" in err
+        # No partial output left behind.
+        assert not (tmp_path / "restored.tar.gz").exists()
 
 
 # ── Daemon behavior ───────────────────────────────────────────────
@@ -887,3 +1195,98 @@ class TestCLIIntegration:
         )
         assert result.returncode == 0
         assert "Available commands" in result.stdout
+
+class TestUpdatesHelpers:
+    """Auto-detection of the upgrade mechanism + systemd-managed detection."""
+
+    def test_default_upgrade_command_venv_with_uv(self, tmp_path, monkeypatch):
+        """A box (venv install + uv present) upgrades via `uv pip install -U`
+        against the venv python and the local repo clone."""
+        from sentinel import cli
+
+        venv = tmp_path / "venv"
+        (venv / "bin").mkdir(parents=True)
+        (venv / "pyvenv.cfg").write_text("home = /usr/bin\n")
+        venv_py = str(venv / "bin" / "python")
+        repo = tmp_path / "src" / "ilai-sentinel"
+        repo.mkdir(parents=True)
+        uv = tmp_path / ".local" / "bin" / "uv"
+        uv.parent.mkdir(parents=True)
+        uv.write_text("#!/bin/sh\n")
+
+        monkeypatch.setattr(cli.sys, "executable", venv_py, raising=False)
+        monkeypatch.setattr(cli.Path, "home", lambda: tmp_path)
+
+        cmd = cli._default_upgrade_command()
+        assert cmd is not None
+        assert cmd[0] == str(uv)
+        assert "pip" in cmd and "-U" in cmd
+        assert venv_py in cmd
+        assert str(repo) in cmd
+
+    def test_default_upgrade_command_venv_without_uv(self, tmp_path, monkeypatch):
+        """A venv with NO uv anywhere falls back to the venv's own pip.
+
+        Simulates a uv-less host: point HOME at an empty dir (so ~/.local/bin/uv
+        doesn't resolve) and make `uv` absent from PATH. On the real box uv IS
+        present (bootstrap installs it under ~/.local/bin), so this is the
+        degenerate case, not the common one.
+        """
+        from sentinel import cli
+
+        venv = tmp_path / "venv"
+        (venv / "bin").mkdir(parents=True)
+        (venv / "pyvenv.cfg").write_text("home = /usr/bin\n")
+        venv_py = str(venv / "bin" / "python")
+
+        no_uv_home = tmp_path / "empty_home"
+        no_uv_home.mkdir()
+        monkeypatch.setattr(cli.sys, "executable", venv_py, raising=False)
+        monkeypatch.setattr(cli.Path, "home", lambda: no_uv_home)
+        monkeypatch.setattr(cli.shutil, "which", lambda name: None)  # uv/pip not on PATH
+
+        cmd = cli._default_upgrade_command()
+        assert cmd is not None
+        # <venvpy> -m pip install -U <target>
+        assert cmd[:3] == [venv_py, "-m", "pip"]
+        assert "-U" in cmd
+
+    def test_default_upgrade_command_non_venv(self, tmp_path, monkeypatch):
+        """A dev / pip --user install (not a venv) upgrades via `pip install -U`."""
+        from sentinel import cli
+
+        plain = tmp_path / "usr" / "bin"
+        plain.mkdir(parents=True)
+        monkeypatch.setattr(cli.sys, "executable", str(plain / "python3"), raising=False)
+        pip_path = tmp_path / "pip3"
+        pip_path.write_text("#!/bin/sh\n")
+        monkeypatch.setattr(
+            cli.shutil,
+            "which",
+            lambda name: str(pip_path) if name in ("pip3", "pip") else None,
+        )
+
+        cmd = cli._default_upgrade_command()
+        assert cmd == [str(pip_path), "install", "-U", "ilai-sentinel"]
+
+    def test_is_managed_by_systemd_cgroup(self, monkeypatch):
+        """The unit's own cgroup path is the precise signal."""
+        from sentinel import cli
+
+        monkeypatch.setattr(
+            cli,
+            "_read_self_cgroup",
+            lambda: "0::/user.slice/user-1001.slice/ilai-sentinel.service",
+        )
+        monkeypatch.delenv("NOTIFY_SOCKET", raising=False)
+        monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
+        assert cli._is_managed_by_systemd() is True
+
+    def test_is_managed_by_systemd_negative(self, monkeypatch):
+        """No signal -> False (the safe direction: do the explicit restart)."""
+        from sentinel import cli
+
+        monkeypatch.setattr(cli, "_read_self_cgroup", lambda: "0::/init.scope")
+        monkeypatch.delenv("NOTIFY_SOCKET", raising=False)
+        monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
+        assert cli._is_managed_by_systemd() is False

@@ -164,7 +164,7 @@ class TestSubcommandParsing:
         parser = build_parser()
         args = parser.parse_args(["updates"])
         assert args.command == "updates"
-        assert args.upgrade_command == "uv tool upgrade ilai-sentinel"
+        assert args.upgrade_command is None  # auto-detected from install layout
         assert args.skip_package_upgrade is False
         assert args.no_restart is False
 
@@ -527,6 +527,8 @@ class TestConfigPathConsistency:
 
         monkeypatch.setattr(cli.Path, "home", lambda: tmp_path)
         monkeypatch.setattr(cli.subprocess, "run", fake_run)
+        # Not running under the service -> it does the explicit restart itself.
+        monkeypatch.setattr(cli, "_is_managed_by_systemd", lambda: False)
 
         cli.cmd_updates(
             argparse.Namespace(
@@ -554,6 +556,47 @@ class TestConfigPathConsistency:
         assert "Updating package: uv tool upgrade ilai-sentinel" in output
         assert "Refreshing user service:" in output
         assert "Restarted ilai-sentinel user service" in output
+
+    def test_updates_under_service_does_not_self_kill(self, tmp_path, monkeypatch, capsys):
+        """When `updates` runs inside the ilai-sentinel service (the normal box
+        case), it must NOT call `systemctl restart` — that would SIGTERM its
+        own ancestor. It upgrades + refreshes the unit and returns."""
+        from sentinel import cli
+
+        commands = []
+
+        def fake_run(command, check):
+            commands.append(command)
+
+        monkeypatch.setattr(cli.Path, "home", lambda: tmp_path)
+        monkeypatch.setattr(cli.subprocess, "run", fake_run)
+        monkeypatch.setattr(cli, "_is_managed_by_systemd", lambda: True)
+
+        cli.cmd_updates(
+            argparse.Namespace(
+                config=None,
+                upgrade_command="uv pip install -U --python /v/bin/python /home/ilai/src/ilai-sentinel",
+                skip_package_upgrade=False,
+                no_restart=False,
+            )
+        )
+
+        # upgrade + unit refresh, but NO systemctl restart.
+        assert commands == [
+            ["uv", "pip", "install", "-U", "--python", "/v/bin/python", "/home/ilai/src/ilai-sentinel"],
+            [
+                "sentinel",
+                "--config",
+                str(DEFAULT_CONFIG_PATH),
+                "service",
+                "--action",
+                "install",
+                "--no-enable",
+            ],
+        ]
+        out = capsys.readouterr().out
+        assert not any(c[0] == "systemctl" or c[0].endswith("systemctl") for c in commands)
+        assert "leaving the restart to systemd" in out
 
     def test_updates_can_skip_upgrade_and_restart(self, tmp_path, monkeypatch, capsys):
         from sentinel import cli
@@ -1152,3 +1195,98 @@ class TestCLIIntegration:
         )
         assert result.returncode == 0
         assert "Available commands" in result.stdout
+
+class TestUpdatesHelpers:
+    """Auto-detection of the upgrade mechanism + systemd-managed detection."""
+
+    def test_default_upgrade_command_venv_with_uv(self, tmp_path, monkeypatch):
+        """A box (venv install + uv present) upgrades via `uv pip install -U`
+        against the venv python and the local repo clone."""
+        from sentinel import cli
+
+        venv = tmp_path / "venv"
+        (venv / "bin").mkdir(parents=True)
+        (venv / "pyvenv.cfg").write_text("home = /usr/bin\n")
+        venv_py = str(venv / "bin" / "python")
+        repo = tmp_path / "src" / "ilai-sentinel"
+        repo.mkdir(parents=True)
+        uv = tmp_path / ".local" / "bin" / "uv"
+        uv.parent.mkdir(parents=True)
+        uv.write_text("#!/bin/sh\n")
+
+        monkeypatch.setattr(cli.sys, "executable", venv_py, raising=False)
+        monkeypatch.setattr(cli.Path, "home", lambda: tmp_path)
+
+        cmd = cli._default_upgrade_command()
+        assert cmd is not None
+        assert cmd[0] == str(uv)
+        assert "pip" in cmd and "-U" in cmd
+        assert venv_py in cmd
+        assert str(repo) in cmd
+
+    def test_default_upgrade_command_venv_without_uv(self, tmp_path, monkeypatch):
+        """A venv with NO uv anywhere falls back to the venv's own pip.
+
+        Simulates a uv-less host: point HOME at an empty dir (so ~/.local/bin/uv
+        doesn't resolve) and make `uv` absent from PATH. On the real box uv IS
+        present (bootstrap installs it under ~/.local/bin), so this is the
+        degenerate case, not the common one.
+        """
+        from sentinel import cli
+
+        venv = tmp_path / "venv"
+        (venv / "bin").mkdir(parents=True)
+        (venv / "pyvenv.cfg").write_text("home = /usr/bin\n")
+        venv_py = str(venv / "bin" / "python")
+
+        no_uv_home = tmp_path / "empty_home"
+        no_uv_home.mkdir()
+        monkeypatch.setattr(cli.sys, "executable", venv_py, raising=False)
+        monkeypatch.setattr(cli.Path, "home", lambda: no_uv_home)
+        monkeypatch.setattr(cli.shutil, "which", lambda name: None)  # uv/pip not on PATH
+
+        cmd = cli._default_upgrade_command()
+        assert cmd is not None
+        # <venvpy> -m pip install -U <target>
+        assert cmd[:3] == [venv_py, "-m", "pip"]
+        assert "-U" in cmd
+
+    def test_default_upgrade_command_non_venv(self, tmp_path, monkeypatch):
+        """A dev / pip --user install (not a venv) upgrades via `pip install -U`."""
+        from sentinel import cli
+
+        plain = tmp_path / "usr" / "bin"
+        plain.mkdir(parents=True)
+        monkeypatch.setattr(cli.sys, "executable", str(plain / "python3"), raising=False)
+        pip_path = tmp_path / "pip3"
+        pip_path.write_text("#!/bin/sh\n")
+        monkeypatch.setattr(
+            cli.shutil,
+            "which",
+            lambda name: str(pip_path) if name in ("pip3", "pip") else None,
+        )
+
+        cmd = cli._default_upgrade_command()
+        assert cmd == [str(pip_path), "install", "-U", "ilai-sentinel"]
+
+    def test_is_managed_by_systemd_cgroup(self, monkeypatch):
+        """The unit's own cgroup path is the precise signal."""
+        from sentinel import cli
+
+        monkeypatch.setattr(
+            cli,
+            "_read_self_cgroup",
+            lambda: "0::/user.slice/user-1001.slice/ilai-sentinel.service",
+        )
+        monkeypatch.delenv("NOTIFY_SOCKET", raising=False)
+        monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
+        assert cli._is_managed_by_systemd() is True
+
+    def test_is_managed_by_systemd_negative(self, monkeypatch):
+        """No signal -> False (the safe direction: do the explicit restart)."""
+        from sentinel import cli
+
+        monkeypatch.setattr(cli, "_read_self_cgroup", lambda: "0::/init.scope")
+        monkeypatch.delenv("NOTIFY_SOCKET", raising=False)
+        monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
+        assert cli._is_managed_by_systemd() is False

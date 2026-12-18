@@ -206,14 +206,41 @@ def cmd_updates(args: argparse.Namespace) -> None:
     """Upgrade Sentinel and refresh its user-level service wiring."""
     config_file = str(_config_path_from_args(args))
 
-    if not args.skip_package_upgrade:
+    # --- 1. Upgrade the package, using the mechanism that matches HOW this
+    # install was laid down. Boxes are provisioned by bootstrap.sh, which
+    # builds a pinned 3.11 venv with `uv venv` + `uv pip install <repo>` — a
+    # PLAIN venv, NOT a `uv tool` install. `uv tool upgrade ilai-sentinel` has
+    # no record of that and always fails with "is not installed", so it must
+    # NOT be the default here. We detect the real layout from the running
+    # interpreter (sys.executable is the venv python) and pick:
+    #   * venv (box / uv-managed)  ->  `uv pip install -U --python <venvpy> <repo>`
+    #   * pip --user (dev / manual)->  `pip install -U ilai-sentinel`
+    # An explicit --upgrade-command still wins (operator override); --skip-
+    # package-upgrade skips the package step entirely (service refresh only).
+    if args.skip_package_upgrade:
+        pass
+    elif args.upgrade_command:
         upgrade_command = shlex.split(args.upgrade_command)
+    else:
+        upgrade_command = _default_upgrade_command()
+        if upgrade_command is None:
+            print(
+                "Could not auto-detect an upgrade mechanism (not a venv, no "
+                "pip on PATH, and no --upgrade-command given). Re-run with an "
+                "explicit command, e.g.:\n"
+                "  sentinel updates --upgrade-command 'uv pip install -U --python "
+                + sys.executable + " /home/" + os.environ.get("USER", "ilai") + "/src/ilai-sentinel'",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+    if not args.skip_package_upgrade:
         print(f"Updating package: {' '.join(upgrade_command)}")
         _run_command(upgrade_command, "package upgrade")
 
-    sentinel_command = _sentinel_executable()
+    # --- 2. Refresh the user service unit (idempotent re-install; no-op if the
+    # ExecStart path is unchanged) and reload the user systemd daemon.
     service_command = [
-        sentinel_command,
+        _sentinel_executable(),
         "--config",
         config_file,
         "service",
@@ -224,12 +251,28 @@ def cmd_updates(args: argparse.Namespace) -> None:
     print(f"Refreshing user service: {' '.join(service_command)}")
     _run_command(service_command, "user service refresh")
 
+    # --- 3. Restart. The upgraded code only takes effect once the daemon
+    # re-execs. When this runs INSIDE the running service (the normal case —
+    # the systemd unit runs `sentinel … daemon`, so a `sentinel updates` issued
+    # on the box is the daemon's own child), `systemctl restart ilai-sentinel`
+    # would SIGTERM our own ancestor and we'd die mid-run before printing
+    # anything. So: if we are the daemon's child, exit 0 and let the restart
+    # we just triggered (or the operator's next restart) pick up the new code.
+    # If we were NOT started by the service (e.g. a direct shell), do the
+    # explicit restart ourselves.
     if args.no_restart:
         print("Skipped service restart. Run this later if needed:")
         print("  systemctl --user restart ilai-sentinel")
-    else:
-        _run_systemctl(["restart", "ilai-sentinel"])
-        print("✅ Restarted ilai-sentinel user service")
+        return
+    if _is_managed_by_systemd():
+        print("Running under the ilai-sentinel service — leaving the restart to "
+              "systemd (self-restart would kill this process). The upgraded code "
+              "is live now that the unit was reloaded; restart the service to "
+              "re-exec if it was already running the new binary.")
+        print("  systemctl --user restart ilai-sentinel")
+        return
+    _run_systemctl(["restart", "ilai-sentinel"])
+    print("✅ Restarted ilai-sentinel user service")
 
 
 def cmd_status(args: argparse.Namespace) -> None:
@@ -845,6 +888,85 @@ def _sentinel_executable() -> str:
     return "sentinel"
 
 
+def _read_self_cgroup() -> str:
+    """Return the contents of /proc/self/cgroup (empty on any error).
+
+    Indirected so tests can monkeypatch it without touching /proc.
+    """
+    try:
+        with open("/proc/self/cgroup") as f:
+            return f.read()
+    except OSError:
+        return ""
+
+
+def _is_managed_by_systemd() -> bool:
+    """True if this process is running under the ilai-sentinel systemd service.
+
+    Signals, in order:
+      1. our own cgroup path names ``ilai-sentinel.service`` (the unit we're
+         being updated by) — the precise, preferred signal;
+      2. ``$NOTIFY_SOCKET`` is set (Type=notify units only);
+      3. we're under a user systemd session (``$XDG_RUNTIME_DIR`` + a
+         ``user.slice`` cgroup).
+    Returning False when unsure is the SAFE direction for `updates`: a
+    false-negative triggers an explicit `systemctl restart` (harmless — the
+    unit was just reloaded), whereas a false-positive would silently skip the
+    restart and the new code would never load.
+    """
+    cgroup = _read_self_cgroup()
+    if "ilai-sentinel.service" in cgroup:
+        return True
+    if os.environ.get("NOTIFY_SOCKET"):
+        return True
+    if os.environ.get("XDG_RUNTIME_DIR") and "user.slice" in cgroup:
+        return True
+    return False
+
+
+def _default_upgrade_command() -> list[str] | None:
+    """Pick the upgrade command that matches how THIS install was laid down.
+
+    Boxes are provisioned by bootstrap.sh into a pinned 3.11 venv via
+    ``uv venv`` + ``uv pip install <repo>`` — a plain venv, not a ``uv tool``
+    install. So the right upgrade is ``uv pip install -U --python <venvpy>
+    <repo>`` (or, if uv is unavailable, the venv's own pip). A non-venv
+    (dev / ``pip install --user``) install upgrades via ``pip install -U``.
+    Returns None if nothing sensible can be detected.
+    """
+    # Is the running interpreter a venv python? (sys.executable lives in <venv>/bin)
+    exe_dir = os.path.dirname(os.path.abspath(sys.executable))
+    in_venv = (os.path.basename(exe_dir) == "bin" and
+               (Path(exe_dir, "..", "pyvenv.cfg").exists() or
+                Path(os.path.dirname(exe_dir), "pyvenv.cfg").exists()))
+
+    if in_venv:
+        venv_py = sys.executable
+        # Locate uv: the box installs it under ~/.local/bin; fall back to PATH.
+        uv = Path.home() / ".local" / "bin" / "uv"
+        if not uv.exists():
+            uv_raw = shutil.which("uv") or ""
+            uv = Path(uv_raw) if uv_raw else None
+        uv_found = uv is not None and uv.exists()
+        # The repo clone path bootstrap uses; fall back to the package name for
+        # a plain `uv pip install -U` if the local clone is absent.
+        user = os.environ.get("USER", "ilai")
+        repo = Path.home() / "src" / "ilai-sentinel"
+        if uv_found:
+            target = str(repo) if repo.exists() else "ilai-sentinel"
+            return [str(uv), "pip", "install", "-U", "--python", venv_py, target]
+        # No uv -> use the venv's own pip to reinstall in place.
+        pip = [venv_py, "-m", "pip"]
+        target = str(repo) if repo.exists() else "ilai-sentinel"
+        return [*pip, "install", "-U", target]
+
+    # Non-venv (dev / pip --user): a plain `pip install -U ilai-sentinel`.
+    pip = shutil.which("pip3") or shutil.which("pip")
+    if pip:
+        return [pip, "install", "-U", "ilai-sentinel"]
+    return None
+
+
 def _config_path_from_args(args: argparse.Namespace) -> Path:
     """Return the config path every command should use for this invocation."""
     if args.config:
@@ -1057,14 +1179,22 @@ def build_parser() -> argparse.ArgumentParser:
         "updates",
         help="Upgrade Sentinel and refresh the user service",
         description=(
-            "Run the package upgrade, reinstall the user systemd service unit, "
-            "reload user systemd, and restart the service."
+            "Upgrade the package (auto-detecting the install layout: venv "
+            "boxes vs pip/dev), reinstall the user systemd service unit, "
+            "reload user systemd, and — when not already running under the "
+            "service — restart it. When run from inside the service, it leaves "
+            "the restart to systemd instead of killing its own process."
         ),
     )
     p_updates.add_argument(
         "--upgrade-command",
-        default="uv tool upgrade ilai-sentinel",
-        help="Package upgrade command to run before service refresh",
+        default=None,
+        help=(
+            "Package upgrade command to run before service refresh. "
+            "If omitted, auto-detected from the install layout: venv boxes "
+            "use `uv pip install -U --python <venvpy> <repo>`; dev/pip installs "
+            "use `pip install -U ilai-sentinel`."
+        ),
     )
     p_updates.add_argument(
         "--skip-package-upgrade",

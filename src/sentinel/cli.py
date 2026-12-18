@@ -824,7 +824,9 @@ def _install_user_service(config_file: str) -> Path:
 
     try:
         unit_dir.mkdir(parents=True, exist_ok=True)
-        unit_path.write_text(unit)
+        unit_changed = not unit_path.exists() or unit_path.read_text() != unit
+        if unit_changed:
+            unit_path.write_text(unit)
         _run_systemctl(["daemon-reload"])
     except OSError as exc:
         print(f"ERROR: Could not install user service: {exc}", file=sys.stderr)
@@ -833,10 +835,52 @@ def _install_user_service(config_file: str) -> Path:
     return unit_path
 
 
+def _user_systemctl_env() -> dict[str, str]:
+    """Build the env for ``systemctl --user``.
+
+    A bare (non-login / SSH) shell for the user has no ``XDG_RUNTIME_DIR`` and
+    no ``DBUS_SESSION_BUS_ADDRESS`` set, so ``systemctl --user`` fails with
+    ``Failed to connect to bus``. When the vars are missing we rehydrate them
+    from ``loginctl show-user`` (the user's runtime dir must exist — it does
+    once linger is enabled, which bootstrap does). Returns an empty dict when
+    nothing needs rehydrating or the lookup fails (the caller then runs with
+    the inherited env).
+    """
+    env = dict(os.environ)
+    if env.get("XDG_RUNTIME_DIR") and env.get("DBUS_SESSION_BUS_ADDRESS"):
+        return {}  # already in a proper user session
+    user = os.environ.get("USER") or os.environ.get("LOGNAME") or ""
+    if not user:
+        return {}
+    try:
+        result = subprocess.run(
+            ["loginctl", "show-user", user, "-p", "RuntimePath", "--value"],
+            check=False, capture_output=True, text=True,
+        )
+    except OSError:
+        return {}
+    runtime = (result.stdout or "").strip()
+    if not runtime or result.returncode != 0:
+        return {}
+    bus = f"unix:path={runtime}/bus"
+    return {"XDG_RUNTIME_DIR": runtime, "DBUS_SESSION_BUS_ADDRESS": bus}
+
+
 def _run_systemctl(args: list[str]) -> None:
-    """Run a user-level systemctl command and exit cleanly on failure."""
+    """Run a user-level systemctl command and exit cleanly on failure.
+
+    The subprocess is given a user-bus env (see :func:`_user_systemctl_env`)
+    so it works even when invoked from a bare shell without a login session.
+    """
     command = ["systemctl", "--user", *args]
-    _run_command(command, "systemctl --user " + " ".join(args))
+    try:
+        subprocess.run(command, check=True, env=_user_systemctl_env() or None)
+    except subprocess.CalledProcessError as exc:
+        print(f"ERROR: {'systemctl --user ' + ' '.join(args)} failed with exit code {exc.returncode}", file=sys.stderr)
+        sys.exit(exc.returncode or 1)
+    except OSError as exc:
+        print(f"ERROR: {'systemctl --user ' + ' '.join(args)} could not be started: {exc}", file=sys.stderr)
+        sys.exit(1)
 
 
 def _systemctl_user_show(unit: str) -> dict[str, str]:

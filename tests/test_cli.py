@@ -386,7 +386,7 @@ class TestConfigPathConsistency:
 
         monkeypatch.setattr(cli.Path, "home", lambda: tmp_path)
         monkeypatch.setattr(cli, "input", lambda prompt: "n", raising=False)
-        monkeypatch.setattr(cli.subprocess, "run", lambda command, check: None)
+        monkeypatch.setattr(cli.subprocess, "run", lambda command, check, env=None: None)
 
         cli.cmd_service(
             argparse.Namespace(config=None, action="install", yes=False, no_enable=False)
@@ -404,7 +404,7 @@ class TestConfigPathConsistency:
 
         commands = []
 
-        def fake_run(command, check):
+        def fake_run(command, check, env=None):
             commands.append(command)
 
         monkeypatch.setattr(cli.Path, "home", lambda: tmp_path)
@@ -432,7 +432,7 @@ class TestConfigPathConsistency:
 
         monkeypatch.setattr(cli.Path, "home", lambda: tmp_path)
         monkeypatch.setattr(cli, "input", lambda prompt: "n", raising=False)
-        monkeypatch.setattr(cli.subprocess, "run", lambda command, check: None)
+        monkeypatch.setattr(cli.subprocess, "run", lambda command, check, env=None: None)
 
         cli.cmd_service(
             argparse.Namespace(config=None, action="install", yes=False, no_enable=False)
@@ -452,7 +452,7 @@ class TestConfigPathConsistency:
 
         commands = []
 
-        def fake_run(command, check):
+        def fake_run(command, check, env=None):
             commands.append(command)
 
         monkeypatch.setattr(cli.Path, "home", lambda: tmp_path)
@@ -477,7 +477,7 @@ class TestConfigPathConsistency:
         def fake_input(prompt):
             raise AssertionError("--yes should not prompt")
 
-        def fake_run(command, check):
+        def fake_run(command, check, env=None):
             commands.append(command)
 
         monkeypatch.setattr(cli.Path, "home", lambda: tmp_path)
@@ -501,7 +501,7 @@ class TestConfigPathConsistency:
         def fake_input(prompt):
             raise AssertionError("--no-enable should not prompt")
 
-        def fake_run(command, check):
+        def fake_run(command, check, env=None):
             commands.append(command)
 
         monkeypatch.setattr(cli.Path, "home", lambda: tmp_path)
@@ -522,7 +522,7 @@ class TestConfigPathConsistency:
         sentinel_bin.parent.mkdir(parents=True)
         sentinel_bin.write_text("#!/bin/sh\n")
 
-        def fake_run(command, check):
+        def fake_run(command, check, env=None):
             commands.append(command)
 
         monkeypatch.setattr(cli.Path, "home", lambda: tmp_path)
@@ -565,7 +565,7 @@ class TestConfigPathConsistency:
 
         commands = []
 
-        def fake_run(command, check):
+        def fake_run(command, check, env=None):
             commands.append(command)
 
         monkeypatch.setattr(cli.Path, "home", lambda: tmp_path)
@@ -603,7 +603,7 @@ class TestConfigPathConsistency:
 
         commands = []
 
-        def fake_run(command, check):
+        def fake_run(command, check, env=None):
             commands.append(command)
 
         monkeypatch.setattr(cli.Path, "home", lambda: tmp_path)
@@ -638,7 +638,7 @@ class TestConfigPathConsistency:
 
         commands = []
 
-        def fake_run(command, check):
+        def fake_run(command, check, env=None):
             commands.append(command)
             return subprocess.CompletedProcess(command, 0)
 
@@ -665,7 +665,7 @@ class TestConfigPathConsistency:
 
         commands = []
 
-        def fake_run(command, check):
+        def fake_run(command, check, env=None):
             commands.append(command)
             return subprocess.CompletedProcess(command, 0)
 
@@ -1290,3 +1290,50 @@ class TestUpdatesHelpers:
         monkeypatch.delenv("NOTIFY_SOCKET", raising=False)
         monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
         assert cli._is_managed_by_systemd() is False
+
+    def test_user_systemctl_env_rehydrates_from_loginctl(self, monkeypatch):
+        """A bare shell (no XDG_RUNTIME_DIR / bus) gets both rehydrated from
+        `loginctl show-user`, so `systemctl --user daemon-reload` can reach the
+        user bus. This is the regression behind 'Failed to connect to bus' when
+        running `sentinel updates` over SSH."""
+        from sentinel import cli
+
+        monkeypatch.setenv("USER", "ilai")
+        monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
+        monkeypatch.delenv("DBUS_SESSION_BUS_ADDRESS", raising=False)
+
+        def fake_run(command, check=False, **kwargs):
+            # The loginctl probe is the only subprocess call we make here.
+            assert command[0] == "loginctl"
+            assert "RuntimePath" in command
+            return subprocess.CompletedProcess(command, 0, stdout="/run/user/1001\n")
+
+        monkeypatch.setattr(cli.subprocess, "run", fake_run)
+        env = cli._user_systemctl_env()
+        assert env == {
+            "XDG_RUNTIME_DIR": "/run/user/1001",
+            "DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/1001/bus",
+        }
+
+    def test_user_systemctl_env_noop_when_already_in_session(self, monkeypatch):
+        """If the shell already has the user bus, no lookup is needed."""
+        from sentinel import cli
+
+        monkeypatch.setenv("XDG_RUNTIME_DIR", "/run/user/1001")
+        monkeypatch.setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/1001/bus")
+        assert cli._user_systemctl_env() == {}
+
+    def test_user_systemctl_env_noop_when_loginctl_fails(self, monkeypatch):
+        """If loginctl can't find a runtime dir (no linger / no session), we
+        fall back to the inherited env rather than inventing one."""
+        from sentinel import cli
+
+        monkeypatch.setenv("USER", "ilai")
+        monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
+        monkeypatch.delenv("DBUS_SESSION_BUS_ADDRESS", raising=False)
+
+        def fake_run(command, check=False, **kwargs):
+            return subprocess.CompletedProcess(command, 1, stdout="")
+
+        monkeypatch.setattr(cli.subprocess, "run", fake_run)
+        assert cli._user_systemctl_env() == {}

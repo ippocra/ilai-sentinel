@@ -449,35 +449,110 @@ def cmd_backup_now(args: argparse.Namespace) -> None:
 
 
 def cmd_restore(args: argparse.Namespace) -> None:
-    """Download a backup object and decrypt it with a DEK from mothership."""
+    """Download a backup object and decrypt it.
+
+    Two paths:
+
+    * **Claim path** (``--claim <jwt>``) — the normal box-restore flow. The
+      claim JWT is self-authenticating (its signature + expiry prove
+      mothership minted it for THIS box), so it works on a fresh box that is
+      not yet enrolled. It redeems the claim to fetch the DEK, downloads the
+      object, verifies the checksum, and decrypts.
+    * **Operator path** (``backup_id`` + ``object_key``) — legacy: requires an
+      enrolled device token and asks mothership to unwrap the DEK for a given
+      BackupLog.
+    """
     _setup_logging(args.log_level)
     config = load_config(args.config)
     token = _load_token(config.auth.token_file)
-    if not token:
-        print("ERROR: No device token found. Run 'enroll' first.", file=sys.stderr)
+    server_url = (args.server or config.server_url or os.environ.get("SENTINEL_SERVER_URL", "")).rstrip("/")
+    if not server_url:
+        print(
+            "ERROR: no mothership URL configured. Use --server or set SENTINEL_SERVER_URL.",
+            file=sys.stderr,
+        )
         sys.exit(1)
 
-    import base64
+    if not args.claim and not (args.backup_id and args.object_key):
+        print(
+            "ERROR: provide --claim <jwt> (box restore) or both backup_id and "
+            "object_key (legacy operator path).",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    import base64  # noqa: F401  (kept: data key handling in restore_object)
 
     from .backup import restore_object
 
-    # 1. Ask mothership for the wrapped DEK of this backup.
-    client = SentinelClient(config.server_url, token)
-    url = urljoin(config.server_url, f"/api/backup-jobs/{args.backup_id}/restore-key/")
-    try:
-        resp = client.session.post(url, headers={"Authorization": f"Bearer {token}"}, timeout=30)
-        resp.raise_for_status()
-        data = resp.json()
-    except Exception as exc:
-        print(f"ERROR: could not fetch restore key: {exc}", file=sys.stderr)
-        sys.exit(1)
-
-    data_key_b64 = data.get("plaintext_data_key", "")
-    if not data_key_b64:
-        print("ERROR: mothership did not return a data key.", file=sys.stderr)
-        sys.exit(1)
+    if args.claim:
+        # ── Claim path: self-authenticating, no enrollment required ────────
+        data = _redeem_restore_claim(server_url, args.claim)
+        data_key_b64 = data.get("data_key", "")
+        if not data_key_b64:
+            print("ERROR: mothership did not return a data key.", file=sys.stderr)
+            sys.exit(1)
+        object_key = data.get("object_key") or args.object_key
+        if not object_key:
+            print("ERROR: redeem response had no object_key.", file=sys.stderr)
+            sys.exit(1)
+        expected_checksum = data.get("checksum_sha256", "")
+        dek_nonce = data.get("dek_nonce", "")
+    else:
+        # ── Legacy operator path: requires an enrolled device token ─────────
+        if not token:
+            print("ERROR: No device token found. Run 'enroll' first.", file=sys.stderr)
+            sys.exit(1)
+        client = SentinelClient(server_url, token)
+        url = urljoin(server_url, f"/api/backup-jobs/{args.backup_id}/restore-key/")
+        try:
+            resp = client.session.post(url, headers={"Authorization": f"Bearer {token}"}, timeout=30)
+            resp.raise_for_status()
+            data = resp.json()
+        except Exception as exc:
+            print(f"ERROR: could not fetch restore key: {exc}", file=sys.stderr)
+            sys.exit(1)
+        data_key_b64 = data.get("data_key") or data.get("plaintext_data_key", "")
+        if not data_key_b64:
+            print("ERROR: mothership did not return a data key.", file=sys.stderr)
+            sys.exit(1)
+        object_key = args.object_key
+        expected_checksum = data.get("checksum_sha256", "")
+        dek_nonce = data.get("dek_nonce", "")
 
     # 2. Download the object from object storage (Seeweb COS / DO Spaces).
+    object_path = _download_backup_object(config, object_key)
+
+    # Verify the ciphertext integrity before decrypting (defense in depth —
+    # the object may have been tampered with in transit or at rest).
+    if expected_checksum:
+        from .backup import _sha256
+
+        actual = _sha256(object_path)
+        if actual != expected_checksum:
+            object_path.unlink(missing_ok=True)
+            print(
+                f"ERROR: checksum mismatch.\n  expected {expected_checksum}\n  got      {actual}",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+
+    # 3. Decrypt.
+    workdir = Path(config.backup.workdir)
+    out = Path(args.out) if args.out else workdir / "restored"
+    restore_object(object_path, out, data_key_b64, dek_nonce)
+    print(f"✅ Restored to {out}")
+    object_path.unlink(missing_ok=True)
+
+
+def _download_backup_object(config, object_key: str) -> Path:
+    """Fetch an encrypted backup object from object storage into the workdir.
+
+    Resolves the storage config, builds an S3/COS client, and downloads
+    ``object_key`` to ``<workdir>/<basename>``. Returns the local path.
+    Exposed as a seam so tests can substitute a fake download without
+    touching boto3 or the real bucket.
+    """
     from .backup import _load_storage_config
     import boto3
 
@@ -494,15 +569,35 @@ def cmd_restore(args: argparse.Namespace) -> None:
     )
     workdir = Path(config.backup.workdir)
     workdir.mkdir(parents=True, exist_ok=True)
-    object_path = workdir / (Path(args.object_key).name)
-    print(f"Downloading {args.object_key} ...")
-    s3.download_file(sc["bucket"], args.object_key, str(object_path))
+    object_path = workdir / (Path(object_key).name)
+    print(f"Downloading {object_key} ...")
+    s3.download_file(sc["bucket"], object_key, str(object_path))
+    return object_path
 
-    # 3. Decrypt.
-    out = Path(args.out) if args.out else workdir / "restored"
-    restore_object(object_path, out, data_key_b64, data.get("dek_nonce", ""))
-    print(f"✅ Restored to {out}")
-    object_path.unlink(missing_ok=True)
+
+def _redeem_restore_claim(server_url: str, claim: str) -> dict:
+    """Redeem a restore-claim JWT for its DEK.
+
+    POST /api/backup/restore-claim/redeem/ {claim}. The claim is the
+    self-authenticating credential — no device token needed (the box may not be
+    enrolled yet). Returns the response dict (data_key, dek_nonce, object_key,
+    checksum_sha256). Raises BackupError on any non-200.
+    """
+    from .backup import BackupError
+
+    url = urljoin(server_url, "/api/backup/restore-claim/redeem/")
+    try:
+        resp = requests.post(url, json={"claim": claim}, timeout=30)
+    except requests.RequestException as exc:
+        raise BackupError(f"redeem request failed: {exc}") from exc
+    if resp.status_code != 200:
+        detail = ""
+        try:
+            detail = resp.json().get("detail", "")
+        except Exception:
+            pass
+        raise BackupError(f"redeem failed (HTTP {resp.status_code}): {detail}")
+    return resp.json()
 
 
 def _maybe_report_token_usage(
@@ -879,13 +974,44 @@ def build_parser() -> argparse.ArgumentParser:
         "restore",
         help="Download and decrypt a stored backup object",
         description=(
-            "Fetch the data key for a backup from mothership (restore-key "
-            "endpoint), download the object from object storage, and decrypt "
-            "it locally. Used in the disaster-recovery runbook."
+            "Restore a backup. Either pass --claim <jwt> (the normal box "
+            "restore flow: the claim JWT is self-authenticating, works on a "
+            "box that is not yet enrolled, and mothership hands over the DEK + "
+            "object key + checksum) or use the legacy operator form with "
+            "backup_id + object_key (requires an enrolled device token). The "
+            "object is downloaded from object storage, its checksum verified, "
+            "and it is decrypted locally."
         ),
     )
-    p_restore.add_argument("backup_id", help="BackupLog id (from mothership dashboard)")
-    p_restore.add_argument("object_key", help="Object key in the bucket")
+    p_restore.add_argument(
+        "--claim",
+        default=None,
+        help=(
+            "Restore-claim JWT (minted by mothership's restore-claim "
+            "endpoint). Self-authenticating — no device token needed. When set, "
+            "backup_id/object_key are not required (the redeem response "
+            "carries the object key)."
+        ),
+    )
+    p_restore.add_argument(
+        "--server",
+        default=None,
+        type=ServerURL,
+        metavar="URL",
+        help="Override the configured mothership URL for this restore",
+    )
+    p_restore.add_argument(
+        "backup_id",
+        nargs="?",
+        default=None,
+        help="(legacy operator path) BackupLog id — from mothership dashboard",
+    )
+    p_restore.add_argument(
+        "object_key",
+        nargs="?",
+        default=None,
+        help="(legacy operator path) Object key in the bucket",
+    )
     p_restore.add_argument(
         "--out",
         default=None,

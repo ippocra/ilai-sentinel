@@ -16,6 +16,13 @@ dependencies = [
     "tomli>=2.0; python_version < '3.11'",
     "tomli-w>=1.0",
     "cryptography>=42.0",
+    # `sentinel restore` downloads the encrypted backup object from object
+    # storage (S3/COS) via _download_backup_object -> boto3. This was missing:
+    # the restore feature was added without declaring the S3 client, so an
+    # on-box `sentinel restore` died with ModuleNotFoundError: boto3 after the
+    # claim redeemed (the redeem step is stdlib+requests only). boto3 pulls in
+    # botocore.
+    "boto3>=1.35,<2.0",
 ]
 license = {text = "Apache-2.0"}
 

@@ -252,33 +252,6 @@ class BackupError(RuntimeError):
     """Backup execution failed (archive, encryption, or upload)."""
 
 
-def _load_storage_config() -> dict | None:
-    """Read object-storage credentials from the environment.
-
-    Same variable names as mothership's ``backup/storage.py`` so an operator
-    can point a box at the same bucket with one set of env vars:
-    ``SEEWEB_COS_*`` (primary) or legacy ``DO_SPACES_*``.
-    Returns None when neither provider is configured.
-    """
-    import os
-
-    for prefix in ("SEEWEB_COS", "DO_SPACES"):
-        bucket = os.environ.get(f"{prefix}_BUCKET", "")
-        endpoint = os.environ.get(f"{prefix}_ENDPOINT_URL", "")
-        region = os.environ.get(f"{prefix}_REGION", "")
-        key_id = os.environ.get(f"{prefix}_ACCESS_KEY_ID", "")
-        secret = os.environ.get(f"{prefix}_SECRET_ACCESS_KEY", "")
-        if bucket and endpoint and key_id and secret:
-            return {
-                "bucket": bucket,
-                "endpoint_url": endpoint,
-                "region": region,
-                "access_key_id": key_id,
-                "secret_access_key": secret,
-            }
-    return None
-
-
 def _source_dirs() -> list[Path]:
     home = Path.home()
     dirs = []

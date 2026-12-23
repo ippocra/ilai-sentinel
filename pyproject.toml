@@ -16,6 +16,9 @@ dependencies = [
     "tomli>=2.0; python_version < '3.11'",
     "tomli-w>=1.0",
     "cryptography>=42.0",
+    # NOTE: no boto3. The restore download uses a mothership-issued presigned
+    # GET URL fetched with plain `requests` (the box holds no object-storage
+    # credentials of its own) — mirroring the upload path's presigned PUT.
 ]
 license = {text = "Apache-2.0"}
 

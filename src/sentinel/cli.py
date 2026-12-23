@@ -563,8 +563,11 @@ def cmd_restore(args: argparse.Namespace) -> None:
         expected_checksum = data.get("checksum_sha256", "")
         dek_nonce = data.get("dek_nonce", "")
 
-    # 2. Download the object from object storage (Seeweb COS / DO Spaces).
-    object_path = _download_backup_object(config, object_key)
+    # 2. Download the object — the box has NO storage creds of its own.
+    #    Mothership issued a presigned GET (download_url) in the redeem
+    #    response; the box just GETs it with plain requests, exactly like the
+    #    upload path (where mothership issues a presigned PUT).
+    object_path = _download_backup_object(config, object_key, data.get("download_url", ""))
 
     # Verify the ciphertext integrity before decrypting (defense in depth —
     # the object may have been tampered with in transit or at rest).
@@ -588,33 +591,40 @@ def cmd_restore(args: argparse.Namespace) -> None:
     object_path.unlink(missing_ok=True)
 
 
-def _download_backup_object(config, object_key: str) -> Path:
-    """Fetch an encrypted backup object from object storage into the workdir.
+def _download_backup_object(config, object_key: str, download_url: str) -> Path:
+    """Fetch the encrypted backup object into the workdir. Returns the local path.
 
-    Resolves the storage config, builds an S3/COS client, and downloads
-    ``object_key`` to ``<workdir>/<basename>``. Returns the local path.
-    Exposed as a seam so tests can substitute a fake download without
-    touching boto3 or the real bucket.
+    The box holds NO object-storage credentials and NO boto3 — it only ever
+    gets the file that mothership provides. Mothership signs a short-lived
+    **presigned GET URL** (``download_url`` from the redeem response, mirroring
+    the upload path's presigned PUT) and the box just ``requests.get``s it and
+    streams to disk. If no URL was issued (storage unconfigured on mothership),
+    there is nothing to download — fail with a clear error.
+
+    Exposed as a seam so tests can substitute a fake download without touching
+    the real bucket.
     """
-    from .backup import _load_storage_config
-    import boto3
-
-    sc = _load_storage_config()
-    if not sc:
-        print("ERROR: no object storage configured on this machine.", file=sys.stderr)
+    if not download_url:
+        print(
+            "ERROR: mothership did not provide a download URL for this backup "
+            "(object storage unconfigured on mothership?). The box holds no "
+            "storage credentials of its own, so it cannot fetch the object.",
+            file=sys.stderr,
+        )
         sys.exit(1)
-    s3 = boto3.client(
-        "s3",
-        endpoint_url=sc["endpoint_url"],
-        region_name=sc["region"],
-        aws_access_key_id=sc["access_key_id"],
-        aws_secret_access_key=sc["secret_access_key"],
-    )
+
+    import requests
+
     workdir = Path(config.backup.workdir)
     workdir.mkdir(parents=True, exist_ok=True)
     object_path = workdir / (Path(object_key).name)
-    print(f"Downloading {object_key} ...")
-    s3.download_file(sc["bucket"], object_key, str(object_path))
+    print(f"Downloading {object_key} (presigned) ...")
+    with requests.get(download_url, stream=True, timeout=600) as resp:
+        resp.raise_for_status()
+        with open(object_path, "wb") as fh:
+            for chunk in resp.iter_content(chunk_size=1024 * 1024):
+                if chunk:
+                    fh.write(chunk)
     return object_path
 
 

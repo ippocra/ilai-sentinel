@@ -945,7 +945,7 @@ class TestCmdRestoreClaimPath:
         # Fake the S3 download: "download" copies the local ciphertext to the workdir.
         downloaded = {}
 
-        def fake_download(cfg, object_key):
+        def fake_download(cfg, object_key, download_url=""):
             downloaded["key"] = object_key
             workdir.mkdir(parents=True, exist_ok=True)
             dest = workdir / (Path(object_key).name)
@@ -1000,7 +1000,7 @@ class TestCmdRestoreClaimPath:
             },
         )
 
-        def fake_download(cfg, object_key):
+        def fake_download(cfg, object_key, download_url=""):
             workdir.mkdir(parents=True, exist_ok=True)
             dest = workdir / (Path(object_key).name)
             dest.write_bytes(ct.read_bytes())
@@ -1020,6 +1020,70 @@ class TestCmdRestoreClaimPath:
         assert "checksum mismatch" in err
         # No partial output left behind.
         assert not (tmp_path / "restored.tar.gz").exists()
+
+
+class TestDownloadBackupObjectPresigned:
+    """The restore download uses ONLY a mothership-issued presigned GET URL —
+    the box holds no storage creds and no boto3. Unit-test the real
+    _download_backup_object (not the monkeypatched seam used by the e2e tests)."""
+
+    def _config(self, tmp_path):
+        from sentinel.config import Config, BackupConfig
+
+        cfg = Config()
+        cfg.backup = BackupConfig(workdir=str(tmp_path / "wd"))
+        return cfg
+
+    def test_no_download_url_exits(self, tmp_path, capsys):
+        from sentinel import cli
+
+        cfg = self._config(tmp_path)
+        with pytest.raises(SystemExit) as exc:
+            cli._download_backup_object(cfg, "bucket/obj.enc", "")
+        assert exc.value.code == 1
+        assert "did not provide a download URL" in capsys.readouterr().err
+
+    def test_downloads_via_presigned_get(self, tmp_path, monkeypatch, capsys):
+        import types
+
+        from sentinel import cli
+
+        cfg = self._config(tmp_path)
+        payload = b"encrypted-bytes" * 10
+        calls = {}
+
+        class _Resp:
+            def __init__(self, data):
+                self._data = data
+
+            def raise_for_status(self):
+                return None
+
+            def iter_content(self, chunk_size=1024):
+                for i in range(0, len(self._data), chunk_size):
+                    yield self._data[i : i + chunk_size]
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        def fake_get(url, stream=True, timeout=None):
+            calls["url"] = url
+            calls["stream"] = stream
+            return _Resp(payload)
+
+        fake_requests = types.SimpleNamespace(get=fake_get)
+        monkeypatch.setitem(sys.modules, "requests", fake_requests)
+
+        dest = cli._download_backup_object(
+            cfg, "ilai-backups/a/obj.enc", "https://s3.example/presigned?sig=x"
+        )
+        # Fetched the exact presigned URL, streamed to disk.
+        assert calls["url"] == "https://s3.example/presigned?sig=x"
+        assert calls["stream"] is True
+        assert dest.read_bytes() == payload
 
 
 # ── Daemon behavior ───────────────────────────────────────────────

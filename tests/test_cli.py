@@ -9,6 +9,7 @@ import argparse
 import shlex
 import subprocess
 import sys
+import types
 from pathlib import Path
 
 import pytest
@@ -386,7 +387,7 @@ class TestConfigPathConsistency:
 
         monkeypatch.setattr(cli.Path, "home", lambda: tmp_path)
         monkeypatch.setattr(cli, "input", lambda prompt: "n", raising=False)
-        monkeypatch.setattr(cli.subprocess, "run", lambda command, check, env=None: None)
+        monkeypatch.setattr(cli.subprocess, "run", lambda command, *args, **kwargs: types.SimpleNamespace(stdout="", returncode=0))
 
         cli.cmd_service(
             argparse.Namespace(config=None, action="install", yes=False, no_enable=False)
@@ -404,8 +405,14 @@ class TestConfigPathConsistency:
 
         commands = []
 
-        def fake_run(command, check, env=None):
-            commands.append(command)
+        def fake_run(command, *args, **kwargs):
+            # _user_systemctl_env() probes `loginctl` (capture_output/text
+            # kwargs) when the user bus env is absent, e.g. on CI runners.
+            # Record only the commands the test asserts on, and return a
+            # CompletedProcess-like stub so the probe degrades to {}.
+            if command and command[0] != "loginctl":
+                commands.append(command)
+            return types.SimpleNamespace(stdout="", returncode=0)
 
         monkeypatch.setattr(cli.Path, "home", lambda: tmp_path)
         monkeypatch.setattr(cli, "input", lambda prompt: "n", raising=False)
@@ -432,7 +439,7 @@ class TestConfigPathConsistency:
 
         monkeypatch.setattr(cli.Path, "home", lambda: tmp_path)
         monkeypatch.setattr(cli, "input", lambda prompt: "n", raising=False)
-        monkeypatch.setattr(cli.subprocess, "run", lambda command, check, env=None: None)
+        monkeypatch.setattr(cli.subprocess, "run", lambda command, *args, **kwargs: types.SimpleNamespace(stdout="", returncode=0))
 
         cli.cmd_service(
             argparse.Namespace(config=None, action="install", yes=False, no_enable=False)
@@ -452,8 +459,14 @@ class TestConfigPathConsistency:
 
         commands = []
 
-        def fake_run(command, check, env=None):
-            commands.append(command)
+        def fake_run(command, *args, **kwargs):
+            # _user_systemctl_env() probes `loginctl` (capture_output/text
+            # kwargs) when the user bus env is absent, e.g. on CI runners.
+            # Record only the commands the test asserts on, and return a
+            # CompletedProcess-like stub so the probe degrades to {}.
+            if command and command[0] != "loginctl":
+                commands.append(command)
+            return types.SimpleNamespace(stdout="", returncode=0)
 
         monkeypatch.setattr(cli.Path, "home", lambda: tmp_path)
         monkeypatch.setattr(cli, "input", lambda prompt: "yes", raising=False)
@@ -477,8 +490,14 @@ class TestConfigPathConsistency:
         def fake_input(prompt):
             raise AssertionError("--yes should not prompt")
 
-        def fake_run(command, check, env=None):
-            commands.append(command)
+        def fake_run(command, *args, **kwargs):
+            # _user_systemctl_env() probes `loginctl` (capture_output/text
+            # kwargs) when the user bus env is absent, e.g. on CI runners.
+            # Record only the commands the test asserts on, and return a
+            # CompletedProcess-like stub so the probe degrades to {}.
+            if command and command[0] != "loginctl":
+                commands.append(command)
+            return types.SimpleNamespace(stdout="", returncode=0)
 
         monkeypatch.setattr(cli.Path, "home", lambda: tmp_path)
         monkeypatch.setattr(cli, "input", fake_input, raising=False)
@@ -501,8 +520,14 @@ class TestConfigPathConsistency:
         def fake_input(prompt):
             raise AssertionError("--no-enable should not prompt")
 
-        def fake_run(command, check, env=None):
-            commands.append(command)
+        def fake_run(command, *args, **kwargs):
+            # _user_systemctl_env() probes `loginctl` (capture_output/text
+            # kwargs) when the user bus env is absent, e.g. on CI runners.
+            # Record only the commands the test asserts on, and return a
+            # CompletedProcess-like stub so the probe degrades to {}.
+            if command and command[0] != "loginctl":
+                commands.append(command)
+            return types.SimpleNamespace(stdout="", returncode=0)
 
         monkeypatch.setattr(cli.Path, "home", lambda: tmp_path)
         monkeypatch.setattr(cli, "input", fake_input, raising=False)
@@ -522,8 +547,14 @@ class TestConfigPathConsistency:
         sentinel_bin.parent.mkdir(parents=True)
         sentinel_bin.write_text("#!/bin/sh\n")
 
-        def fake_run(command, check, env=None):
-            commands.append(command)
+        def fake_run(command, *args, **kwargs):
+            # _user_systemctl_env() probes `loginctl` (capture_output/text
+            # kwargs) when the user bus env is absent, e.g. on CI runners.
+            # Record only the commands the test asserts on, and return a
+            # CompletedProcess-like stub so the probe degrades to {}.
+            if command and command[0] != "loginctl":
+                commands.append(command)
+            return types.SimpleNamespace(stdout="", returncode=0)
 
         monkeypatch.setattr(cli.Path, "home", lambda: tmp_path)
         monkeypatch.setattr(cli.subprocess, "run", fake_run)
@@ -565,8 +596,14 @@ class TestConfigPathConsistency:
 
         commands = []
 
-        def fake_run(command, check, env=None):
-            commands.append(command)
+        def fake_run(command, *args, **kwargs):
+            # _user_systemctl_env() probes `loginctl` (capture_output/text
+            # kwargs) when the user bus env is absent, e.g. on CI runners.
+            # Record only the commands the test asserts on, and return a
+            # CompletedProcess-like stub so the probe degrades to {}.
+            if command and command[0] != "loginctl":
+                commands.append(command)
+            return types.SimpleNamespace(stdout="", returncode=0)
 
         monkeypatch.setattr(cli.Path, "home", lambda: tmp_path)
         monkeypatch.setattr(cli.subprocess, "run", fake_run)
@@ -603,8 +640,14 @@ class TestConfigPathConsistency:
 
         commands = []
 
-        def fake_run(command, check, env=None):
-            commands.append(command)
+        def fake_run(command, *args, **kwargs):
+            # _user_systemctl_env() probes `loginctl` (capture_output/text
+            # kwargs) when the user bus env is absent, e.g. on CI runners.
+            # Record only the commands the test asserts on, and return a
+            # CompletedProcess-like stub so the probe degrades to {}.
+            if command and command[0] != "loginctl":
+                commands.append(command)
+            return types.SimpleNamespace(stdout="", returncode=0)
 
         monkeypatch.setattr(cli.Path, "home", lambda: tmp_path)
         monkeypatch.setattr(cli.subprocess, "run", fake_run)
@@ -638,9 +681,14 @@ class TestConfigPathConsistency:
 
         commands = []
 
-        def fake_run(command, check, env=None):
-            commands.append(command)
-            return subprocess.CompletedProcess(command, 0)
+        def fake_run(command, *args, **kwargs):
+            # _user_systemctl_env() probes `loginctl` (capture_output/text
+            # kwargs) when the user bus env is absent, e.g. on CI runners.
+            # Record only the commands the test asserts on, and return a
+            # CompletedProcess-like stub so the probe degrades to {}.
+            if command and command[0] != "loginctl":
+                commands.append(command)
+            return types.SimpleNamespace(stdout="", returncode=0)
 
         monkeypatch.setattr(cli.subprocess, "run", fake_run)
 
@@ -665,9 +713,14 @@ class TestConfigPathConsistency:
 
         commands = []
 
-        def fake_run(command, check, env=None):
-            commands.append(command)
-            return subprocess.CompletedProcess(command, 0)
+        def fake_run(command, *args, **kwargs):
+            # _user_systemctl_env() probes `loginctl` (capture_output/text
+            # kwargs) when the user bus env is absent, e.g. on CI runners.
+            # Record only the commands the test asserts on, and return a
+            # CompletedProcess-like stub so the probe degrades to {}.
+            if command and command[0] != "loginctl":
+                commands.append(command)
+            return types.SimpleNamespace(stdout="", returncode=0)
 
         monkeypatch.setattr(cli.subprocess, "run", fake_run)
 

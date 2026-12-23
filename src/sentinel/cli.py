@@ -719,7 +719,10 @@ def cmd_daemon(args: argparse.Namespace) -> None:
     # own cadence (job_poll_interval_seconds, default 6h) independent of the
     # metrics interval, so a queued backup job is picked up within one poll
     # cycle even though the metrics loop ticks much more often.
-    last_job_poll = 0.0
+    # None = "not polled yet": poll on the first cycle regardless of how
+    # long the host has been up (monotonic() < interval on a fresh VM
+    # otherwise suppresses the first poll entirely).
+    last_job_poll = None
 
     logger.info(
         "Sentinel daemon starting (server=%s, interval=%ds, job-poll=%ds)",
@@ -776,7 +779,7 @@ def cmd_daemon(args: argparse.Namespace) -> None:
             # delay the next attempt by a full interval, so the clock only
             # advances on a completed poll.
             now = time.monotonic()
-            if now - last_job_poll >= config.job_poll_interval_seconds:
+            if last_job_poll is None or now - last_job_poll >= config.job_poll_interval_seconds:
                 _backup_tick(client, config)
                 last_job_poll = now
 

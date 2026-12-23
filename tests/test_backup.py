@@ -57,8 +57,8 @@ class TestEncryptStream:
         assert restored.read_bytes() == src.read_bytes()
 
     def test_roundtrip_multi_segment(self, tmp_path, dek_b64):
-        """File > 256 MiB produces multiple segments."""
-        big = secrets.token_bytes(300 * 1024 * 1024)  # 300 MiB → 2 segments
+        """File > 32 MiB produces multiple segments."""
+        big = secrets.token_bytes(300 * 1024 * 1024)  # 300 MiB → 10 segments
         src = tmp_path / "big"
         src.write_bytes(big)
         ct = tmp_path / "big.enc"
@@ -66,7 +66,7 @@ class TestEncryptStream:
 
         blob = ct.read_bytes()
         seg_count = int.from_bytes(blob[16:20], "big")
-        assert seg_count == 2
+        assert seg_count == 10
 
         restored = tmp_path / "out"
         restore_object(ct, restored, dek_b64, nonce_hex)
@@ -102,6 +102,37 @@ class TestEncryptStream:
         with pytest.raises(BackupError, match="invalid data key"):
             encrypt_stream(src, tmp_path / "x", base64.b64encode(b"short").decode())
 
+    def test_restore_streams_without_loading_whole_file(self, tmp_path, dek_b64, monkeypatch):
+        """Regression: restore_object used Path.read_bytes() + a list of
+        every decrypted segment + b"".join — ~3x the file in RAM, OOM-killed
+        on 2 GiB boxes. It must stream segment by segment."""
+        src = tmp_path / "plain"
+        src.write_bytes(secrets.token_bytes(1024 * 1024))
+        ct = tmp_path / "plain.enc"
+        nonce_hex = encrypt_stream(src, ct, dek_b64)
+
+        original_read_bytes = Path.read_bytes
+
+        def _forbidden(self, *args, **kwargs):
+            raise AssertionError("restore_object must not load the whole file into memory")
+
+        monkeypatch.setattr(Path, "read_bytes", _forbidden)
+        try:
+            restore_object(ct, tmp_path / "out", dek_b64, nonce_hex)
+        finally:
+            monkeypatch.setattr(Path, "read_bytes", original_read_bytes)
+        assert (tmp_path / "out").read_bytes() == src.read_bytes()
+
+    def test_truncated_ciphertext_fails_and_leaves_no_partial_output(self, tmp_path, dek_b64):
+        src = tmp_path / "plain"
+        src.write_bytes(b"x" * 1024)
+        ct = tmp_path / "plain.enc"
+        nonce_hex = encrypt_stream(src, ct, dek_b64)
+        ct.write_bytes(ct.read_bytes()[:-10])  # chop the tail of the segment
+        with pytest.raises(BackupError, match="truncated"):
+            restore_object(ct, tmp_path / "out", dek_b64, nonce_hex)
+        assert not (tmp_path / "out").exists()
+
     def test_large_file_over_2gb(self, tmp_path, dek_b64):
         """AES-GCM caps at 2 GiB; segmented SIV must not."""
         src = tmp_path / "big"
@@ -115,7 +146,7 @@ class TestEncryptStream:
 
         blob = ct.read_bytes()
         seg_count = int.from_bytes(blob[16:20], "big")
-        assert seg_count == 9  # 2.1 GiB / 256 MiB ≈ 9 segments
+        assert seg_count == 66  # 33 × 64 MiB / 32 MiB per segment
 
         restored = tmp_path / "out"
         restore_object(ct, restored, dek_b64, nonce_hex)

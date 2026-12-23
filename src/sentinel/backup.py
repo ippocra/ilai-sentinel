@@ -326,7 +326,7 @@ def encrypt_stream(
 ) -> str:
     """AES-256-SIV-encrypt a file in segments.
 
-    Each 256 MiB segment is encrypted independently with a derived per-segment
+    Each 32 MiB segment is encrypted independently with a derived per-segment
     nonce, so files of any size are supported (no 2 GiB AEAD limit).
 
     Output format (binary):
@@ -347,25 +347,35 @@ def encrypt_stream(
             raise BackupError(f"invalid nonce: expected {SIV_NONCE_SIZE} bytes")
 
     aead = AESSIV(dek)
-    SEG_SIZE = 256 * 1024 * 1024  # 256 MiB per segment
+    # 32 MiB, not 256 MiB: one segment is the unit held in memory, so
+    # this bounds peak RSS to a few hundred MiB on a 2 GiB box no matter
+    # how large the backup is. The format stores seg_len per segment, so
+    # restore_object() reads any segment size — old 256 MiB-segment
+    # backups restore unchanged.
+    SEG_SIZE = 32 * 1024 * 1024
 
-    # Read all segments, encrypt each
-    segments: list[bytes] = []
-    with open(plaintext_path, "rb") as f:
+    # Stream segment by segment, holding at most ONE segment in memory.
+    # The old implementation accumulated every segment in a list, so peak
+    # RSS was ~2x the whole file (plus the caller's copy) — enough to OOM
+    # a 2 GiB box on any multi-hundred-MiB backup. The segment count is
+    # not known until EOF, so write a placeholder header and patch the
+    # count in place once streaming finishes; the wire format is
+    # unchanged.
+    seg_count = 0
+    with open(plaintext_path, "rb") as fin, open(ciphertext_path, "wb") as fout:
+        fout.write(master_nonce)
+        fout.write((0).to_bytes(4, "big"))  # placeholder, patched below
         while True:
-            chunk = f.read(SEG_SIZE)
+            chunk = fin.read(SEG_SIZE)
             if not chunk:
                 break
-            seg_index = len(segments)
-            seg_nonce = hashlib.sha256(master_nonce + seg_index.to_bytes(4, "big")).digest()[:SIV_NONCE_SIZE]
-            segments.append(aead.encrypt(chunk, [seg_nonce]))
-
-    with open(ciphertext_path, "wb") as f:
-        f.write(master_nonce)
-        f.write(len(segments).to_bytes(4, "big"))
-        for seg in segments:
-            f.write(len(seg).to_bytes(4, "big"))
-            f.write(seg)
+            seg_nonce = hashlib.sha256(master_nonce + seg_count.to_bytes(4, "big")).digest()[:SIV_NONCE_SIZE]
+            seg_ct = aead.encrypt(chunk, [seg_nonce])
+            fout.write(len(seg_ct).to_bytes(4, "big"))
+            fout.write(seg_ct)
+            seg_count += 1
+        fout.seek(SIV_NONCE_SIZE)
+        fout.write(seg_count.to_bytes(4, "big"))
 
     return master_nonce.hex()
 
@@ -546,6 +556,17 @@ def execute_backup(
         ciphertext_path.unlink(missing_ok=True)
 
 
+def _read_exact(fh, n: int, what: str) -> bytes:
+    """Read exactly ``n`` bytes or raise BackupError (truncated object)."""
+    buf = fh.read(n)
+    while len(buf) < n:
+        more = fh.read(n - len(buf))
+        if not more:
+            raise BackupError(f"truncated backup object: expected {n} bytes for {what}, got {len(buf)}")
+        buf += more
+    return buf
+
+
 def restore_object(
     ciphertext_path: Path,
     plaintext_path: Path,
@@ -557,31 +578,41 @@ def restore_object(
     Format: nonce_master(16) || seg_count(4) || [seg_len(4) || seg_ct(N)] × N
     (AES-256-SIV, segmented).  Used by operators with the DEK returned by
     ``POST /api/backup/restore-key/``.
+
+    Streams segment by segment, holding at most ONE segment in memory.
+    The old implementation did ``ciphertext_path.read_bytes()``, kept every
+    decrypted segment in a list, then ``b"".join``-ed them — peak RSS was
+    ~3x the whole file, so the OOM killer SIGKILLed ``sentinel restore``
+    on 2 GiB boxes (the shell reported plain ``Killed``). Peak is now
+    bounded by one segment, regardless of backup size. On any
+    failure the partial plaintext file is removed so a half-decrypted
+    tarball is never mistaken for a complete one.
     """
     dek = base64.b64decode(data_key_b64)
+    if len(dek) != 32:
+        raise BackupError(f"invalid data key: expected 32 bytes, got {len(dek)}")
     aead = AESSIV(dek)
-    blob = ciphertext_path.read_bytes()
 
-    master_nonce = blob[:SIV_NONCE_SIZE]
-    if master_nonce.hex() != nonce_hex:
-        raise BackupError("nonce mismatch between file and backup log")
+    total_written = 0
+    try:
+        with open(ciphertext_path, "rb") as fin, open(plaintext_path, "wb") as fout:
+            master_nonce = _read_exact(fin, SIV_NONCE_SIZE, "master nonce")
+            if master_nonce.hex() != nonce_hex:
+                raise BackupError("nonce mismatch between file and backup log")
 
-    offset = SIV_NONCE_SIZE
-    seg_count = int.from_bytes(blob[offset:offset + 4], "big")
-    offset += 4
+            seg_count = int.from_bytes(_read_exact(fin, 4, "segment count"), "big")
+            for i in range(seg_count):
+                seg_len = int.from_bytes(_read_exact(fin, 4, f"segment {i} length"), "big")
+                seg_ct = _read_exact(fin, seg_len, f"segment {i} ciphertext")
+                seg_nonce = hashlib.sha256(master_nonce + i.to_bytes(4, "big")).digest()[:SIV_NONCE_SIZE]
+                plaintext = aead.decrypt(seg_ct, [seg_nonce])
+                fout.write(plaintext)
+                total_written += len(plaintext)
+    except Exception:
+        plaintext_path.unlink(missing_ok=True)
+        raise
 
-    plaintext_parts: list[bytes] = []
-    for i in range(seg_count):
-        seg_len = int.from_bytes(blob[offset:offset + 4], "big")
-        offset += 4
-        seg_ct = blob[offset:offset + seg_len]
-        offset += seg_len
-        seg_nonce = hashlib.sha256(master_nonce + i.to_bytes(4, "big")).digest()[:SIV_NONCE_SIZE]
-        plaintext_parts.append(aead.decrypt(seg_ct, [seg_nonce]))
-
-    plaintext = b"".join(plaintext_parts)
-    plaintext_path.write_bytes(plaintext)
     logger.info(
         "Restored %s -> %s (%d bytes, %d segments)",
-        ciphertext_path, plaintext_path, len(plaintext), seg_count,
+        ciphertext_path, plaintext_path, total_written, seg_count,
     )

@@ -1,0 +1,151 @@
+# Auto-release: tag ilai-sentinel on every merge to main.
+#
+# Why: the version is dynamic (hatch-vcs derives it from git tags at build
+# time — see pyproject.toml), so there is no version constant to bump in a
+# PR. The tag IS the version: `sentinel updates` fetches the newest v* tag
+# and reinstalls from it, and `uv tool install ...@vX.Y.Z` pins a tag. When
+# the tag step was manual, main drifted ahead of the latest tag and boxes
+# silently stayed on the provisioned version.
+#
+# Bump rule (from commits since the latest tag, merge commits excluded):
+#   - breaking change (`feat!:` / `fix!:` or `BREAKING CHANGE:` in body)
+#       -> minor bump (pre-1.0: never major)
+#   - `feat:` -> minor bump
+#   - anything else (`fix:`, `chore:`, `docs:`, ...) -> patch bump
+#   - workflow-only changes (.github/ only) -> no release
+#
+# Idempotent: if the computed tag already exists on origin, no-op.
+# Gated on the test suite: a red suite tags nothing.
+
+name: release
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ilai-sentinel-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Test and auto-tag
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.11"
+
+      - name: Install package and test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install ".[dev]"
+
+      - name: Run tests
+        run: python -m pytest -q
+
+      - name: Compute next tag
+        id: version
+        shell: bash
+        run: |
+          python - <<'PY'
+          import os
+          import re
+          import subprocess
+
+          def git(*args, check=True):
+              return subprocess.run(
+                  ["git", *args], check=check, capture_output=True, text=True
+              )
+
+          try:
+              latest = git("describe", "--tags", "--abbrev=0").stdout.strip()
+              has_tag = True
+          except subprocess.CalledProcessError:
+              latest, has_tag = "v0.0.0", False
+
+          if has_tag and git("rev-parse", "HEAD").stdout.strip() == git(
+              "rev-parse", f"{latest}^{{commit}}"
+          ).stdout.strip():
+              print(f"HEAD is already at {latest}; nothing to release.")
+              skip = True
+              with open(os.environ["GITHUB_OUTPUT"], "a") as fh:
+                  fh.write("skip=true\n")
+              raise SystemExit(0)
+
+          rng = f"{latest}..HEAD" if has_tag else "HEAD"
+          raw = git("log", f"--format=%s%x1f%B%x1e", rng).stdout
+          records = [r for r in raw.split("\x1e") if r.strip()]
+          bump = "patch"
+          for record in records:
+              subject, _, body = record.partition("\x1f")
+              subject = subject.strip()
+              if subject.startswith("Merge "):
+                  continue
+              if re.match(r"^[a-z]+(\([^)]+\))?!:", subject) or "BREAKING CHANGE:" in body:
+                  bump = "minor"  # pre-1.0: breaking bumps minor, never major
+              elif re.match(r"^feat(\([^)]+\))?:", subject) and bump != "minor":
+                  bump = "minor"
+
+          if has_tag:
+              files = git("diff", "--name-only", rng).stdout.splitlines()
+          else:
+              files = git("ls-files").stdout.splitlines()
+          if files and all(f.startswith(".github/") for f in files):
+              print("Only .github/ changed; no release.")
+              with open(os.environ["GITHUB_OUTPUT"], "a") as fh:
+                  fh.write("skip=true\n")
+              raise SystemExit(0)
+
+          match = re.fullmatch(r"v(\d+)\.(\d+)\.(\d+)", latest)
+          if not match:
+              raise SystemExit(f"Latest tag {latest!r} is not semver vX.Y.Z")
+          major, minor, patch = map(int, match.groups())
+          if bump == "minor":
+              minor += 1
+              patch = 0
+          else:
+              patch += 1
+          version, tag = f"{major}.{minor}.{patch}", f"v{major}.{minor}.{patch}"
+
+          if git("ls-remote", "--tags", "origin", f"refs/tags/{tag}", check=False).stdout.strip():
+              print(f"Tag {tag} already exists on origin; nothing to do.")
+              with open(os.environ["GITHUB_OUTPUT"], "a") as fh:
+                  fh.write("skip=true\n")
+              raise SystemExit(0)
+
+          print(f"Next release: {tag} ({bump} bump from {latest})")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as fh:
+              fh.write("skip=false\n")
+              fh.write(f"version={version}\n")
+              fh.write(f"tag={tag}\n")
+          PY
+
+      - name: Create and push tag
+        if: steps.version.outputs.skip != 'true'
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          git config user.name  "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          SUBJECT=$(git log -1 --pretty=%s "${GITHUB_SHA}")
+          MSG="ilai-sentinel v${VERSION} — auto-tagged on merge to main (${GITHUB_SHA}): ${SUBJECT}"
+          git tag -a "${TAG}" -m "${MSG}"
+          git push origin "${TAG}"
+
+      - name: Report
+        if: steps.version.outputs.skip != 'true'
+        run: |
+          echo "Released ilai-sentinel ${{ steps.version.outputs.version }} as tag ${{ steps.version.outputs.tag }} on main."
+          echo "::notice title=Released::ilai-sentinel ${{ steps.version.outputs.version }} tagged as ${{ steps.version.outputs.tag }}"

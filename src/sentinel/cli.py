@@ -234,6 +234,14 @@ def cmd_updates(args: argparse.Namespace) -> None:
             )
             sys.exit(1)
     if not args.skip_package_upgrade:
+        if not args.upgrade_command:
+            # Auto-detected venv installs reinstall from the local clone
+            # (~/src/ilai-sentinel) — but bootstrap cloned it shallow at a
+            # pinned tag, so without this fetch the clone can never move
+            # forward and `updates` silently reinstalls the same version.
+            repo = _local_repo_path()
+            if repo is not None:
+                _refresh_repo_to_latest_tag(repo)
         print(f"Updating package: {' '.join(upgrade_command)}")
         _run_command(upgrade_command, "package upgrade")
 
@@ -262,14 +270,14 @@ def cmd_updates(args: argparse.Namespace) -> None:
     # explicit restart ourselves.
     if args.no_restart:
         print("Skipped service restart. Run this later if needed:")
-        print("  systemctl --user restart ilai-sentinel")
+        print("  " + _manual_restart_command())
         return
     if _is_managed_by_systemd():
         print("Running under the ilai-sentinel service — leaving the restart to "
               "systemd (self-restart would kill this process). The upgraded code "
               "is live now that the unit was reloaded; restart the service to "
               "re-exec if it was already running the new binary.")
-        print("  systemctl --user restart ilai-sentinel")
+        print("  " + _manual_restart_command())
         return
     _run_systemctl(["restart", "ilai-sentinel"])
     print("✅ Restarted ilai-sentinel user service")
@@ -976,6 +984,92 @@ def _is_managed_by_systemd() -> bool:
     if os.environ.get("XDG_RUNTIME_DIR") and "user.slice" in cgroup:
         return True
     return False
+
+
+def _manual_restart_command() -> str:
+    """A ``systemctl --user`` restart that works from a bare SSH shell.
+
+    A bare (non-login) shell has no ``XDG_RUNTIME_DIR`` /
+    ``DBUS_SESSION_BUS_ADDRESS``, so a plain ``systemctl --user restart``
+    fails with ``Failed to connect to bus``. Rehydrate both from
+    ``loginctl`` first — the same values :func:`_user_systemctl_env`
+    derives for internal calls. ``bash -lc`` is not a fix: SSH shells
+    don't source the PAM runtime setup either.
+    """
+    return (
+        'export XDG_RUNTIME_DIR=$(loginctl show-user "$USER" -p RuntimePath --value) '
+        'DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"; '
+        "systemctl --user restart ilai-sentinel"
+    )
+
+
+def _local_repo_path() -> Path | None:
+    """The local clone bootstrap installed from, if present.
+
+    Only the venv (box) layout installs from a local clone; dev installs
+    use the package name and have nothing to refresh here.
+    """
+    repo = Path.home() / "src" / "ilai-sentinel"
+    return repo if repo.exists() else None
+
+
+def _refresh_repo_to_latest_tag(repo: Path) -> bool:
+    """Fetch origin and move ``repo`` to the newest ``v*`` tag.
+
+    Bootstrap clones with ``--depth 1 --branch <pinned tag>``, so the
+    clone is a single shallow commit with no refs to move to. Without a
+    fetch + checkout, ``uv pip install -U <repo>`` reinstalls exactly
+    the version the box was provisioned with and ``sentinel updates``
+    appears to succeed while changing nothing. Returns True when the
+    clone is at (or was moved to) the latest tag. A fetch failure is a
+    warning, not fatal: the install step still runs against the current
+    checkout rather than stranding the box with no update at all.
+    """
+    def _git(*args: str, check: bool = False) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            ["git", "-C", str(repo), *args],
+            capture_output=True, text=True, check=check,
+        )
+
+    try:
+        fetch = _git("fetch", "--tags", "--depth", "1", "origin")
+    except OSError as exc:
+        print(f"WARNING: could not fetch ilai-sentinel tags from origin ({exc}); "
+              f"reinstalling the current checkout at {repo}", file=sys.stderr)
+        return False
+    if fetch.returncode != 0:
+        print(f"WARNING: git fetch of ilai-sentinel tags failed "
+              f"(exit {fetch.returncode}); reinstalling the current checkout at {repo}",
+              file=sys.stderr)
+        return False
+
+    tags = _git("tag", "--list", "v*", "--sort=-v:refname")
+    latest = tags.stdout.splitlines()[0].strip() if tags.returncode == 0 and tags.stdout.strip() else ""
+    if not latest:
+        print(f"WARNING: no v* tags found in {repo} after fetch; reinstalling the current checkout",
+              file=sys.stderr)
+        return False
+
+    current = _git("describe", "--tags", "--exact-match", "HEAD")
+    if current.returncode == 0 and current.stdout.strip() == latest:
+        print(f"ilai-sentinel clone already at latest tag {latest}")
+        return True
+
+    status = _git("status", "--porcelain")
+    if status.returncode == 0 and status.stdout.strip():
+        print(f"ERROR: {repo} has uncommitted changes — refusing to move it to "
+              f"{latest}. Commit or stash them, then re-run `sentinel updates`.",
+              file=sys.stderr)
+        sys.exit(1)
+
+    try:
+        _git("checkout", "--quiet", latest, check=True)
+    except subprocess.CalledProcessError as exc:
+        print(f"ERROR: could not check out {latest} in {repo} (exit {exc.returncode})",
+              file=sys.stderr)
+        sys.exit(exc.returncode or 1)
+    print(f"ilai-sentinel clone updated to {latest}")
+    return True
 
 
 def _default_upgrade_command() -> list[str] | None:

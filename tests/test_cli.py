@@ -1333,6 +1333,98 @@ class TestUpdatesHelpers:
         cmd = cli._default_upgrade_command()
         assert cmd == [str(pip_path), "install", "-U", "ilai-sentinel"]
 
+    def _fake_git(self, monkeypatch, repo, behaviour):
+        """Route cli.subprocess.run by git subcommand; record calls."""
+        from sentinel import cli
+
+        calls = []
+
+        def fake_run(command, capture_output=False, text=False, check=False, **kwargs):
+            calls.append(list(command))
+            action = behaviour.get(command[3])
+            if callable(action):
+                result = action(command)
+            else:
+                result = action
+            if check and result.returncode != 0:
+                raise subprocess.CalledProcessError(result.returncode, command)
+            return result
+
+        monkeypatch.setattr(cli.subprocess, "run", fake_run)
+        return calls
+
+    def test_refresh_repo_moves_shallow_clone_to_latest_tag(self, tmp_path, monkeypatch):
+        """Regression: bootstrap's `--depth 1 --branch v0.3.6` clone has
+        nothing to upgrade to until `updates` fetches tags and checks out
+        the newest one."""
+        from sentinel import cli
+
+        repo = tmp_path / "src" / "ilai-sentinel"
+        repo.mkdir(parents=True)
+        ok = lambda out="": subprocess.CompletedProcess([], 0, stdout=out)  # noqa: E731
+        behaviour = {
+            "fetch": ok(),
+            "tag": ok("v0.3.7\nv0.3.6\n"),
+            "describe": subprocess.CompletedProcess([], 1, stdout=""),  # HEAD is not a tag
+            "status": ok(""),
+            "checkout": ok(),
+        }
+        calls = self._fake_git(monkeypatch, repo, behaviour)
+        assert cli._refresh_repo_to_latest_tag(repo) is True
+        subcommands = [c[3] for c in calls]
+        assert subcommands == ["fetch", "tag", "describe", "status", "checkout"]
+        assert calls[-1][-1] == "v0.3.7"
+
+    def test_refresh_repo_noop_when_already_at_latest(self, tmp_path, monkeypatch):
+        from sentinel import cli
+
+        repo = tmp_path / "src" / "ilai-sentinel"
+        repo.mkdir(parents=True)
+        ok = lambda out="": subprocess.CompletedProcess([], 0, stdout=out)  # noqa: E731
+        behaviour = {
+            "fetch": ok(),
+            "tag": ok("v0.3.7\n"),
+            "describe": ok("v0.3.7\n"),
+        }
+        calls = self._fake_git(monkeypatch, repo, behaviour)
+        assert cli._refresh_repo_to_latest_tag(repo) is True
+        assert [c[3] for c in calls] == ["fetch", "tag", "describe"]  # no checkout
+
+    def test_refresh_repo_fetch_failure_warns_and_keeps_checkout(self, tmp_path, monkeypatch):
+        from sentinel import cli
+
+        repo = tmp_path / "src" / "ilai-sentinel"
+        repo.mkdir(parents=True)
+        behaviour = {"fetch": subprocess.CompletedProcess([], 128, stdout="")}
+        calls = self._fake_git(monkeypatch, repo, behaviour)
+        assert cli._refresh_repo_to_latest_tag(repo) is False
+        assert [c[3] for c in calls] == ["fetch"]
+
+    def test_refresh_repo_refuses_dirty_tree(self, tmp_path, monkeypatch):
+        from sentinel import cli
+
+        repo = tmp_path / "src" / "ilai-sentinel"
+        repo.mkdir(parents=True)
+        ok = lambda out="": subprocess.CompletedProcess([], 0, stdout=out)  # noqa: E731
+        behaviour = {
+            "fetch": ok(),
+            "tag": ok("v0.3.7\n"),
+            "describe": subprocess.CompletedProcess([], 1, stdout=""),
+            "status": ok(" M src/sentinel/cli.py\n"),
+        }
+        self._fake_git(monkeypatch, repo, behaviour)
+        with pytest.raises(SystemExit):
+            cli._refresh_repo_to_latest_tag(repo)
+
+    def test_manual_restart_command_rehydrates_bus_env(self):
+        from sentinel import cli
+
+        cmd = cli._manual_restart_command()
+        assert "loginctl show-user" in cmd
+        assert "RuntimePath" in cmd
+        assert 'DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"' in cmd
+        assert cmd.rstrip().endswith("systemctl --user restart ilai-sentinel")
+
     def test_is_managed_by_systemd_cgroup(self, monkeypatch):
         """The unit's own cgroup path is the precise signal."""
         from sentinel import cli

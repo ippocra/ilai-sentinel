@@ -76,6 +76,15 @@ EXCLUDES = {
     # Stale local snapshots — the remote backup supersedes them.
     ".curator_backups",
     "backups",
+    # Re-downloadable toolchains / install staging — bootstrap and Hermes
+    # re-create these. Shipping incompressible binaries in every backup
+    # blew past Seeweb COS single-PUT limits (4.09 GB archive, HTTP 503).
+    "tools", "installs",
+    # VCS history of the Hermes checkout (re-cloned by bootstrap);
+    # "git" also matches ".git" via the dotted-variant rule.
+    "git",
+    # Pre-update snapshots of live state.db files — the live DB is backed up.
+    "state-snapshots",
     # Offline metrics queue — not part of recovery state.
     "queue.db",
 }
@@ -281,10 +290,16 @@ def _add_recursive(tar: "tarfile.TarFile", root: Path, arcname: str) -> None:
             fp = rel / name
             if _is_excluded(fp):
                 continue
+            # Preserve the path relative to the source root: flattening to
+            # the basename made nested files (e.g. profile state.db) collide
+            # and unrecoverable on restore.
+            arc = (
+                Path(arcname) / name
+                if rel == Path(".")
+                else Path(arcname) / rel / name
+            )
             # Absolute source path, arcname relative to the source root.
-            tar.add(str(Path(dirpath) / name),
-                    arcname=(Path(arcname) / name).as_posix(),
-                    recursive=False)
+            tar.add(str(Path(dirpath) / name), arcname=arc.as_posix(), recursive=False)
 
 
 def build_archive(workdir: Path) -> tuple[Path, int]:

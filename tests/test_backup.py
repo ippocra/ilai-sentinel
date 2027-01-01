@@ -22,6 +22,7 @@ from sentinel.backup import (
     _count_files,
     _sha256,
     _sqlite_hot_copy,
+    build_archive,
     build_tiered_archive,
     encrypt_stream,
     execute_backup,
@@ -379,6 +380,56 @@ class TestExecuteBackupTiered:
 
         with pytest.raises(BackupError, match="no presigned URL for tier"):
             execute_backup(_FakeClient(), cfg, {"id": "job"}, upload, encryption)
+
+
+# ── build_archive excludes (legacy monolithic path) ────────────────────
+
+
+class TestBuildArchiveExcludes:
+    def test_toolchains_and_snapshots_excluded_live_state_kept(self, tmp_path, monkeypatch):
+        """Re-downloadable toolchains must not bloat the archive.
+
+        Regression: poseidon's archive was 4.09 GB (tools/ + installs/
+        environments + .git packs + state-snapshots) and every presigned
+        PUT to Seeweb COS failed with HTTP 503. Live state.db files and
+        skills must still be backed up.
+        """
+        home = tmp_path / "home"
+        hermes = home / ".hermes"
+        # Bulk that must be excluded.
+        (hermes / "tools" / "chromium-1254").mkdir(parents=True)
+        (hermes / "tools" / "chromium-1254" / "chrome").write_bytes(b"bin" * 100)
+        (hermes / "installs" / "abc" / "environments").mkdir(parents=True)
+        (hermes / "installs" / "abc" / "environments" / "venv").write_bytes(b"venv")
+        (hermes / "hermes-agent" / ".git" / "objects" / "pack").mkdir(parents=True)
+        (hermes / "hermes-agent" / ".git" / "objects" / "pack" / "pack-1.pack").write_bytes(b"pack")
+        (hermes / "state-snapshots" / "20260101").mkdir(parents=True)
+        (hermes / "state-snapshots" / "20260101" / "state.db").write_bytes(b"snapshot")
+        (hermes / "profiles" / "p1" / "state-snapshots").mkdir(parents=True)
+        (hermes / "profiles" / "p1" / "state-snapshots" / "state.db").write_bytes(b"snapshot")
+        # Recovery state that must be kept.
+        (hermes / "skills" / "s").mkdir(parents=True)
+        (hermes / "skills" / "s" / "SKILL.md").write_text("# Skill")
+        (hermes / "state.db").write_bytes(b"live-db")
+        (hermes / "profiles" / "p1").mkdir(parents=True, exist_ok=True)
+        (hermes / "profiles" / "p1" / "state.db").write_bytes(b"profile-live-db")
+        sentinel_state = home / ".local" / "share" / "ilai-sentinel"
+        sentinel_state.mkdir(parents=True)
+        (sentinel_state / "device.token").write_text("tok")
+
+        monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+        archive_path, _size = build_archive(tmp_path / "work")
+
+        with tarfile.open(archive_path, "r:gz") as tf:
+            names = tf.getnames()
+        assert ".hermes/state.db" in names
+        assert ".hermes/profiles/p1/state.db" in names
+        assert ".hermes/skills/s/SKILL.md" in names
+        assert ".local/share/ilai-sentinel/device.token" in names
+        assert not any("/tools/" in n for n in names), names
+        assert not any("/installs/" in n for n in names), names
+        assert not any("/.git/" in n for n in names), names
+        assert not any("state-snapshots" in n for n in names), names
 
 
 # ── Helpers ─────────────────────────────────────────────────────────
